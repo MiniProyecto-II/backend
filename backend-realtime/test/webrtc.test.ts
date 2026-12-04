@@ -4,7 +4,7 @@ import { io, Socket } from "socket.io-client";
 import { Timestamp } from "firebase-admin/firestore";
 import { createRealtimeServer, Dependencies } from "../src/realtime";
 import { readConfig } from "../src/config";
-import { readIceServers, DEFAULT_STUN_URLS } from "../../src/config/iceServers";
+import { readIceServers, ICE_EMPTY_WARNING } from "../../src/config/iceServers";
 
 // T-03: señalización WebRTC (BE-01), servidores ICE (BE-02) y malla P2P (BE-03).
 const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -43,7 +43,12 @@ function escuchar(s: Socket, eventos: string[]) {
 }
 
 test("BE-02: lee STUN/TURN de variables de entorno y valida la configuración", () => {
-  assert.deepEqual(readIceServers({}), [{ urls: DEFAULT_STUN_URLS }], "sin variables usa el STUN público");
+  const avisos: string[] = [];
+  assert.deepEqual(readIceServers({}, m => avisos.push(m)), [], "sin variables no hay servidores por defecto");
+  assert.deepEqual(avisos, [ICE_EMPTY_WARNING], "y se advierte que la lista está vacía");
+  assert.deepEqual(readIceServers({ ICE_TURN_URLS: "turn:t.com:3478", ICE_TURN_USERNAME: "u", ICE_TURN_CREDENTIAL: "c" }, m => avisos.push(m)),
+    [{ urls: ["turn:t.com:3478"], username: "u", credential: "c" }], "solo TURN: sin STUN añadido");
+  assert.equal(avisos.length, 1, "con TURN no hay advertencia");
   assert.deepEqual(readIceServers({ ICE_STUN_URLS: "stun:a.com:3478, stuns:b.com:5349", ICE_TURN_URLS: "turn:t.com:3478?transport=udp,turns:t.com:5349", ICE_TURN_USERNAME: "user", ICE_TURN_CREDENTIAL: "pass" }), [
     { urls: ["stun:a.com:3478", "stuns:b.com:5349"] },
     { urls: ["turn:t.com:3478?transport=udp", "turns:t.com:5349"], username: "user", credential: "pass" },
@@ -51,6 +56,8 @@ test("BE-02: lee STUN/TURN de variables de entorno y valida la configuración", 
   assert.throws(() => readIceServers({ ICE_TURN_URLS: "turn:t.com:3478" }), /ICE_TURN_USERNAME/);
   assert.throws(() => readIceServers({ ICE_STUN_URLS: "http://a.com" }), /ICE_STUN_URLS/);
   assert.throws(() => readIceServers({ ICE_TURN_URLS: "stun:t.com", ICE_TURN_USERNAME: "u", ICE_TURN_CREDENTIAL: "c" }), /ICE_TURN_URLS/);
+  assert.throws(() => readIceServers({ ICE_TURN_URLS: "http://usuario:secreto@t.com", ICE_TURN_USERNAME: "u", ICE_TURN_CREDENTIAL: "c" }),
+    (e: Error) => /posición 1/.test(e.message) && !e.message.includes("secreto"), "el error no repite la URL");
   const config = readConfig({ PORT: "3001", CORS_ORIGINS: "http://localhost:5173", ICE_STUN_URLS: "stun:x.com:3478" });
   assert.deepEqual(config.iceServers, [{ urls: ["stun:x.com:3478"] }]);
 });
@@ -81,6 +88,32 @@ test("BE-02 y BE-03: join-room devuelve socketId, peers e iceServers; peer-joine
   await delay(50);
   assert.deepEqual(tercero.data.peers.map((p: any) => p.socketId).sort(), [ana.id, beto.id].sort());
   assert.equal(vistosAna.length, 2);
+});
+
+test("BE-02: los iceServers (con la credencial TURN) solo llegan a un usuario autenticado y nunca a los logs", async t => {
+  const salida: string[] = [];
+  for (const metodo of ["log", "info", "warn", "error", "debug"] as const) {
+    t.mock.method(console, metodo, (...args: unknown[]) => { salida.push(args.map(String).join(" ")); });
+  }
+  const { connect } = await montar(t);
+  await assert.rejects(connect(""), /No autorizado/, "sin token no hay conexión");
+  const { server } = await montar(t);
+  const port = (server.http.address() as any).port;
+  const sinSesion = io(`http://127.0.0.1:${port}`, { transports: ["websocket"], auth: { token: "" }, extraHeaders: { Origin: "http://localhost:5173" }, reconnection: false });
+  t.after(() => { sinSesion.disconnect(); });
+  const recibido: unknown[] = [];
+  sinSesion.onAny((_e, p) => recibido.push(p));
+  sinSesion.emit("join-room", { roomId: "A" }, (r: unknown) => recibido.push(r));
+  sinSesion.emit("webrtc-ice-servers", {}, (r: unknown) => recibido.push(r));
+  await delay(200);
+  assert.equal(sinSesion.connected, false);
+  assert.ok(!JSON.stringify(recibido).includes("iceServers") && !JSON.stringify(recibido).includes("turn:"), "un cliente sin sesión no recibe los iceServers");
+
+  const ana = await connect("ana");
+  assert.deepEqual((await ack(ana, "join-room", { roomId: "A" })).data.iceServers[1], turn, "con sesión sí la recibe");
+  readIceServers({ ICE_TURN_URLS: "turn:t.com:3478", ICE_TURN_USERNAME: "usuario-secreto", ICE_TURN_CREDENTIAL: "clave-secreta" });
+  readIceServers({});
+  assert.ok(!salida.some(l => /clave-secreta|usuario-secreto|credential/.test(l)), "la credencial no aparece en los logs");
 });
 
 test("BE-01: oferta, respuesta y candidatos ICE llegan solo al peer indicado", async t => {

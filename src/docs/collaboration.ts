@@ -52,7 +52,7 @@ export const collaborationSchemas = {
   IceServersResponse: {
     type: "object", required: ["iceServers"],
     properties: { iceServers: { type: "array", items: ref("IceServer") } },
-    example: { iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }, { urls: ["turn:turn.ejemplo.com:3478?transport=udp", "turns:turn.ejemplo.com:5349"], username: "usuario-turn", credential: "clave-turn" }] },
+    example: { iceServers: [{ urls: ["stun:turn.ejemplo.com:3478"] }, { urls: ["turn:turn.ejemplo.com:3478?transport=udp", "turn:turn.ejemplo.com:3478?transport=tcp", "turns:turn.ejemplo.com:443?transport=tcp"], username: "usuario-turn", credential: "clave-turn" }] },
   },
   ApiError: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } },
 };
@@ -107,7 +107,7 @@ export const collaborationPaths = {
   "/api/v1/rtc/ice-servers": {
     get: {
       tags: ["WebRTC"], operationId: "getIceServers", summary: "Servidores ICE (STUN/TURN) para WebRTC (T-03)",
-      description: "Requiere Authorization Bearer con un ID token Firebase. Devuelve la lista para `new RTCPeerConnection({ iceServers })`. Se configura con variables de entorno: `ICE_STUN_URLS` (lista separada por comas, stun: o stuns:; si está vacía se usa stun:stun.l.google.com:19302), `ICE_TURN_URLS` (turn: o turns:, opcional), `ICE_TURN_USERNAME` e `ICE_TURN_CREDENTIAL` (obligatorias si hay TURN). Si la configuración es inválida, el servicio no arranca. backend-realtime entrega la misma lista en el ack de join-room y en el evento webrtc-ice-servers.",
+      description: "Requiere Authorization Bearer con un ID token Firebase. Devuelve la lista para `new RTCPeerConnection({ iceServers })`. Se configura con variables de entorno: `ICE_STUN_URLS` (lista separada por comas, stun: o stuns:; opcional), `ICE_TURN_URLS` (turn: o turns:, opcional), `ICE_TURN_USERNAME` e `ICE_TURN_CREDENTIAL` (obligatorias si hay TURN). No hay servidores por defecto: sin ninguna variable devuelve una lista vacía y el servicio registra una advertencia. Si la configuración es inválida, el servicio no arranca. backend-realtime entrega la misma lista en el ack de join-room y en el evento webrtc-ice-servers.",
       security: [{ bearerAuth: [] }],
       responses: { ...authErrors, "200": response("Servidores ICE configurados", ref("IceServersResponse")), "500": error("Error interno") },
     },
