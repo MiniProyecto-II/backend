@@ -39,7 +39,7 @@ El cliente conecta con `io(URL_REALTIME, { auth: { token: firebaseIdToken } })`.
 | webrtc-offer / webrtc-answer / webrtc-ice-candidate | Cliente → servidor → un socket | Señalización WebRTC; ver «Videollamada WebRTC» |
 | webrtc-ice-servers | Cliente | Ack con {iceServers} |
 | peer-joined | Servidor a la sala (menos quien entra) | {roomId,socketId,userId,userName}; un socket entra a la malla P2P |
-| peer-left | Servidor a la sala | {roomId,socketId,userId,userName,reason}; un socket sale de la malla P2P |
+| peer-left | Servidor a la sala | {roomId,socketId,userId,userName,reason,detail?}; un socket sale de la malla P2P (left, disconnected o replaced; ver «Liberación de recursos P2P») |
 
 Los acknowledgements usan `{ok:true,data}` o `{ok:false,error:{code,message}}`. Códigos: INVALID_ROOM, ROOM_NOT_FOUND, NOT_IN_ROOM, INVALID_MESSAGE, PEER_NOT_FOUND, INVALID_SIGNAL, UNAUTHORIZED, DISCONNECTED, BUSY, SERVICE_UNAVAILABLE. Una falla de escritura no emite new-message. Las operaciones de cada socket se serializan; se limita la cola a 32 y los paquetes a 32 KiB. La presencia agrupa pestañas de un mismo usuario y se limpia en desconexión.
 
@@ -175,6 +175,36 @@ socket.on("webrtc-offer", async ({ from, sdp }) => {
 });
 socket.on("webrtc-answer", ({ from, sdp }) => pcs.get(from)?.setRemoteDescription(sdp));
 socket.on("webrtc-ice-candidate", ({ from, candidate }) => pcs.get(from)?.addIceCandidate(candidate ?? undefined));
+socket.on("peer-left", ({ socketId }) => { pcs.get(socketId)?.close(); pcs.delete(socketId); quitarVideo(socketId); });
+```
+
+## Liberación de recursos P2P al desconectarse (US-12 · BE-05)
+
+Cuando el servidor detecta que un socket se desconectó, libera lo P2P antes que la presencia:
+
+1. Lo quita de la malla de **todas** las salas en las que estaba.
+2. Emite a cada sala `peer-left` `{ roomId, socketId, userId, userName, reason: "disconnected", detail }`. `detail` es el motivo de Socket.IO: `client namespace disconnect` (el cliente cerró), `transport close` (se cortó la conexión), `ping timeout` (dejó de responder el latido) o `server namespace disconnect` (expiró la sesión).
+3. Desde ese momento, cualquier `webrtc-offer`, `webrtc-answer` o `webrtc-ice-candidate` hacia ese socket responde `PEER_NOT_FOUND`.
+4. Después siguen `participant-left` y `room-users` si era la última conexión del usuario.
+
+Si el socket ya había salido con `room:leave`, o la sala se eliminó, no se repite `peer-left`.
+
+**Detección más rápida.** El latido de Socket.IO se acorta para que un cliente que se cae sin avisar (red perdida, portátil suspendido) se libere en unos 15 s en vez de 45 s:
+
+| Variable | Por defecto | Rango |
+| --- | --- | --- |
+| `SOCKET_PING_INTERVAL_MS` | 10000 | 1000 a 60000 |
+| `SOCKET_PING_TIMEOUT_MS` | 5000 | 1000 a 60000 |
+
+**Reconexión sin peers fantasma.** Al reconectar, el cliente puede enviar `join-room { roomId, lastMessageId, previousSocketId }` con su socket anterior. Si ese socket sigue abierto para el servidor (el latido aún no lo detectó) y es del mismo usuario, se libera de inmediato con `peer-left` `reason: "replaced"` y se cierra. Un `previousSocketId` de otro usuario se ignora.
+
+```js
+let previousSocketId;
+socket.on("connect", async () => {
+  const { data } = await socket.emitWithAck("join-room", { roomId, lastMessageId, previousSocketId });
+  previousSocketId = data.socketId;
+});
+socket.on("disconnect", () => { pcs.forEach(pc => pc.close()); pcs.clear(); }); // liberar también en el cliente
 socket.on("peer-left", ({ socketId }) => { pcs.get(socketId)?.close(); pcs.delete(socketId); quitarVideo(socketId); });
 ```
 

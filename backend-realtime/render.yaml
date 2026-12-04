@@ -31,3 +31,8 @@ services:
         sync: false
       - key: ICE_TURN_CREDENTIAL
         sync: false
+      # Latido de Socket.IO (US-12). Vacío = 10000 y 5000 ms.
+      - key: SOCKET_PING_INTERVAL_MS
+        sync: false
+      - key: SOCKET_PING_TIMEOUT_MS
+        sync: false

@@ -6,6 +6,20 @@ export interface RealtimeConfig {
   corsOrigins: string[];
   /** Servidores STUN/TURN para WebRTC (T-03 · BE-02). Si falta, se usa el STUN público por defecto. */
   iceServers?: IceServer[];
+  /** Latido de Socket.IO para detectar clientes caídos (US-12 · BE-05). */
+  pingIntervalMs?: number;
+  pingTimeoutMs?: number;
+}
+
+/** Valores por defecto: un cliente que deja de responder se detecta en unos 15 s (Socket.IO trae 45 s). */
+export const DEFAULT_PING_INTERVAL_MS = 10000;
+export const DEFAULT_PING_TIMEOUT_MS = 5000;
+
+function readMs(value: string | undefined, fallback: number, name: string, min: number, max: number) {
+  if (value === undefined || value.trim() === "") return fallback;
+  const ms = Number(value);
+  if (!Number.isInteger(ms) || ms < min || ms > max) throw new Error(`${name} debe ser un entero entre ${min} y ${max} (milisegundos).`);
+  return ms;
 }
 
 export function readConfig(values: NodeJS.ProcessEnv = process.env): RealtimeConfig {
@@ -22,5 +36,9 @@ export function readConfig(values: NodeJS.ProcessEnv = process.env): RealtimeCon
       throw new Error("CORS_ORIGINS solo admite orígenes exactos HTTPS de Vercel y http://localhost:5173.");
     }
   }
-  return { port, corsOrigins, iceServers: readIceServers(values) };
+  return {
+    port, corsOrigins, iceServers: readIceServers(values),
+    pingIntervalMs: readMs(values.SOCKET_PING_INTERVAL_MS, DEFAULT_PING_INTERVAL_MS, "SOCKET_PING_INTERVAL_MS", 1000, 60000),
+    pingTimeoutMs: readMs(values.SOCKET_PING_TIMEOUT_MS, DEFAULT_PING_TIMEOUT_MS, "SOCKET_PING_TIMEOUT_MS", 1000, 60000),
+  };
 }

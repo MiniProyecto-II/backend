@@ -35,6 +35,19 @@ export class PeerMesh {
     return [...(this.rooms.get(roomId)?.values() ?? [])].filter(p => p.socketId !== exceptSocketId);
   }
 
+  /**
+   * Quita el socket de todas las salas de la malla (US-12 · BE-05) y devuelve dónde estaba,
+   * para avisar a los peers de cada sala. Las salas que quedan vacías se borran.
+   */
+  removeSocket(socketId: string): Array<{ roomId: string; peer: Peer }> {
+    const removed: Array<{ roomId: string; peer: Peer }> = [];
+    for (const roomId of [...this.rooms.keys()]) {
+      const peer = this.remove(roomId, socketId);
+      if (peer) removed.push({ roomId, peer });
+    }
+    return removed;
+  }
+
   /** Olvida la sala completa (por ejemplo, cuando el anfitrión la elimina). */
   deleteRoom(roomId: string): void {
     this.rooms.delete(roomId);

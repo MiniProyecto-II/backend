@@ -1,7 +1,7 @@
 import { Server } from "socket.io";
 import { createHttpServer } from "./http";
 import { createSocketAuthMiddleware } from "./auth";
-import type { RealtimeConfig } from "./config";
+import { DEFAULT_PING_INTERVAL_MS, DEFAULT_PING_TIMEOUT_MS, type RealtimeConfig } from "./config";
 import type { getRoomById } from "../../src/repositories/roomRepository";
 import type { createMessage, getLatestMessages, getMessagesAfter } from "../../src/repositories/messageRepository";
 import { MESSAGE_TEXT_MAX_LENGTH, toMessageResponse, type MessageResponse } from "../../src/models/message";
@@ -59,8 +59,12 @@ export interface RoomUsersPayload { roomId: string; users: RoomUser[]; count: nu
 
 /** Payload de peer-joined. */
 export type PeerPayload = Peer & { roomId: string };
-/** Payload de peer-left. reason: "left" (room:leave). */
-export type PeerLeftPayload = PeerPayload & { reason: string };
+/**
+ * Payload de peer-left. reason: "left" (room:leave), "disconnected" (se cayó o cerró la conexión;
+ * detail trae el motivo de Socket.IO) o "replaced" (el mismo usuario volvió con un socket nuevo).
+ */
+export type PeerLeftReason = "left" | "disconnected" | "replaced";
+export type PeerLeftPayload = PeerPayload & { reason: PeerLeftReason; detail?: string };
 
 /** Límites de la señalización: una SDP de audio y video ronda 3-10 KB; el paquete total no pasa de 32 KiB. */
 export const SDP_MAX_LENGTH = 30000;
@@ -110,6 +114,9 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     cors: { origin: (origin, callback) => callback(null, allowed(origin)) },
     allowRequest: (req, callback) => callback(null, allowed(req.headers.origin)),
     maxHttpBufferSize: 32768,
+    // US-12 · BE-05: latido más corto para detectar antes a un cliente caído y liberar sus recursos P2P.
+    pingInterval: config.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS,
+    pingTimeout: config.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
   });
   const presence = new Map<string, Map<string, Identity>>();
   // Hora en que entró cada socket a cada sala: roomId -> socketId -> ms (US-09, para joinedAt).
@@ -117,6 +124,15 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
   // Malla P2P por sala (T-03 · BE-03) y servidores ICE (T-03 · BE-02).
   const mesh = new PeerMesh();
   const iceServers = config.iceServers ?? readIceServers({});
+  /**
+   * Libera todo lo P2P de un socket (US-12 · BE-05): lo quita de la malla de cada sala y avisa
+   * peer-left a los demás para que cierren su RTCPeerConnection. Se puede llamar varias veces.
+   */
+  const releasePeer = (socketId: string, reason: PeerLeftReason, detail?: string) => {
+    for (const { roomId, peer } of mesh.removeSocket(socketId)) {
+      io.to(channel(roomId)).except(socketId).emit(EVENTS.peerLeft, { roomId, ...peer, reason, ...(detail ? { detail } : {}) } satisfies PeerLeftPayload);
+    }
+  };
   const channel = roomChannel;
   const snapshot = (roomId: string) => {
     const users = new Map<string, { uid: string; username: string; connections: number }>();
@@ -187,7 +203,7 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       publish(roomId);
     };
     /** Sale de la malla P2P de la sala y avisa a los demás peers para que cierren su RTCPeerConnection. */
-    const leaveMesh = (roomId: string, reason: string) => {
+    const leaveMesh = (roomId: string, reason: PeerLeftReason) => {
       const peer = mesh.remove(roomId, socket.id);
       if (peer) socket.to(channel(roomId)).emit(EVENTS.peerLeft, { roomId, ...peer, reason } satisfies PeerLeftPayload);
     };
@@ -260,6 +276,14 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
         publishRoomUsers(id); // usuario nuevo: listado actualizado a toda la sala
       }
       publish(id);
+      // US-12: al reconectar, el cliente puede indicar su socket anterior. Si sigue vivo para el servidor
+      // (el latido aún no lo detectó) y es del mismo usuario, se libera ya y se cierra, para que los demás
+      // no queden con una conexión P2P fantasma.
+      const previous = typeof payload?.previousSocketId === "string" ? io.of("/").sockets.get(payload.previousSocketId) : undefined;
+      if (previous && previous.id !== socket.id && (previous.data.identity as Identity | undefined)?.uid === identity.uid) {
+        releasePeer(previous.id, "replaced");
+        previous.disconnect(true);
+      }
       // Malla P2P: quien entra recibe los peers actuales y les envía la oferta; ellos reciben peer-joined.
       const self: Peer = { socketId: socket.id, userId: identity.uid, userName: identity.username };
       if (mesh.add(id, self).added) socket.to(channel(id)).emit(EVENTS.peerJoined, { roomId: id, ...self } satisfies PeerPayload);
@@ -327,8 +351,11 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     });
     registerSignal(EVENTS.webrtcIceServers, () => ({ iceServers }));
 
-    socket.on("disconnect", () => {
+    // US-12 · BE-05: al detectar la desconexión (cierre, caída de red, latido sin respuesta o sesión
+    // expirada) se liberan primero los recursos P2P y después la presencia.
+    socket.on("disconnect", reason => {
       clearTimeout(timer);
+      releasePeer(socket.id, "disconnected", reason);
       for (const id of [...joined]) remove(id);
     });
   });
@@ -342,5 +369,5 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     mesh.deleteRoom(roomId); // room-deleted ya avisa a los clientes que cierren sus conexiones P2P
     for (const socket of io.of("/").sockets.values()) (socket.data.joined as Set<string> | undefined)?.delete(roomId);
   };
-  return { http, io, evictRoom, mesh, close: () => new Promise<void>(resolve => io.close(() => resolve())) };
+  return { http, io, evictRoom, mesh, releasePeer, close: () => new Promise<void>(resolve => io.close(() => resolve())) };
 }
