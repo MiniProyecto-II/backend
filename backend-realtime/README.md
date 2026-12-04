@@ -124,11 +124,11 @@ El servidor solo hace la señalización: reenvía ofertas SDP, respuestas y cand
 
 | Variable | Uso |
 | --- | --- |
-| `ICE_STUN_URLS` | Lista separada por comas (`stun:` o `stuns:`). Vacía = `stun:stun.l.google.com:19302`. |
+| `ICE_STUN_URLS` | Lista separada por comas (`stun:` o `stuns:`). Opcional. |
 | `ICE_TURN_URLS` | Lista separada por comas (`turn:` o `turns:`). Opcional, recomendada para redes con NAT estricto. |
 | `ICE_TURN_USERNAME`, `ICE_TURN_CREDENTIAL` | Obligatorias si hay `ICE_TURN_URLS`. |
 
-Si la configuración está incompleta o una URL no tiene el esquema correcto, el servicio no arranca. El cliente recibe la lista en el ack de `join-room` (`iceServers`), con el evento `webrtc-ice-servers` o con `GET /api/v1/rtc/ice-servers` de la API (documentado en Swagger, etiqueta WebRTC). Las credenciales TURN quedan visibles para cualquier usuario con sesión: usar un usuario TURN exclusivo para esta app.
+No hay servidores por defecto: si no se configura ninguno, `iceServers` es `[]` y el servicio registra una advertencia al arrancar (sin URLs ni credenciales). Si la configuración está incompleta o una URL no tiene el esquema correcto, el servicio no arranca. El cliente recibe la lista en el ack de `join-room` (`iceServers`), con el evento `webrtc-ice-servers` o con `GET /api/v1/rtc/ice-servers` de la API (documentado en Swagger, etiqueta WebRTC). Las credenciales TURN quedan visibles para cualquier usuario con sesión: usar un usuario TURN exclusivo para esta app.
 
 **Malla P2P (BE-03).**
 
