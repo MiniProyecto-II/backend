@@ -31,6 +31,9 @@ export const EVENTS = {
   webrtcIceServers: "webrtc-ice-servers",
   peerJoined: "peer-joined",
   peerLeft: "peer-left",
+  // US-09: listado de usuarios conectados en la sala
+  roomUsers: "room-users",
+  getRoomUsers: "get-room-users",
 } as const;
 const LEGACY_ALIASES = { [EVENTS.joinRoom]: "room:join", [EVENTS.sendMessage]: "message:send" } as const;
 
@@ -48,6 +51,11 @@ export interface ParticipantPayload { roomId: string; userId: string; userName: 
 
 /** Canal de Socket.IO de cada sala. También lo usa roomWatcher para avisar de cambios en la sala. */
 export const roomChannel = (roomId: string) => `study-room:${roomId}`;
+
+/** Un usuario conectado en la sala (sus pestañas se agrupan en connections). */
+export interface RoomUser { userId: string; userName: string; connections: number; joinedAt: string }
+/** Payload de room-users y de participants en el ack de join-room (US-09 · BE-04). */
+export interface RoomUsersPayload { roomId: string; users: RoomUser[]; count: number }
 
 /** Payload de peer-joined. */
 export type PeerPayload = Peer & { roomId: string };
@@ -104,6 +112,8 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     maxHttpBufferSize: 32768,
   });
   const presence = new Map<string, Map<string, Identity>>();
+  // Hora en que entró cada socket a cada sala: roomId -> socketId -> ms (US-09, para joinedAt).
+  const joinedAt = new Map<string, Map<string, number>>();
   // Malla P2P por sala (T-03 · BE-03) y servidores ICE (T-03 · BE-02).
   const mesh = new PeerMesh();
   const iceServers = config.iceServers ?? readIceServers({});
@@ -117,6 +127,27 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     return { roomId, users: [...users.values()], count: users.size };
   };
   const publish = (roomId: string) => io.to(channel(roomId)).emit("presence:update", snapshot(roomId));
+  /**
+   * Listado de usuarios conectados (US-09 · BE-04): uno por usuario, ordenados por hora de entrada.
+   * joinedAt es la entrada de su conexión más antigua que sigue en la sala.
+   */
+  const roomUsers = (roomId: string): RoomUsersPayload => {
+    const users = new Map<string, RoomUser & { since: number }>();
+    for (const [socketId, member] of presence.get(roomId) ?? []) {
+      const since = joinedAt.get(roomId)?.get(socketId) ?? Date.now();
+      const previous = users.get(member.uid);
+      users.set(member.uid, {
+        userId: member.uid, userName: member.username,
+        connections: (previous?.connections ?? 0) + 1,
+        since: Math.min(previous?.since ?? since, since), joinedAt: "",
+      });
+    }
+    const list = [...users.values()].sort((a, b) => a.since - b.since || a.userId.localeCompare(b.userId))
+      .map(({ since, ...user }) => ({ ...user, joinedAt: new Date(since).toISOString() }));
+    return { roomId, users: list, count: list.length };
+  };
+  /** Transmite room-users a todos los sockets de la sala, incluido quien entra. */
+  const publishRoomUsers = (roomId: string) => io.to(channel(roomId)).emit(EVENTS.roomUsers, roomUsers(roomId));
 
   /**
    * Mensajes que el cliente se perdió. Con lastMessageId válido de esa sala: los posteriores (máx. 200).
@@ -147,8 +178,12 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       joined.delete(roomId);
       const members = presence.get(roomId);
       const wasMember = members?.delete(socket.id) ?? false;
-      if (!members?.size) presence.delete(roomId);
-      if (wasMember && !userPresent(members)) io.to(channel(roomId)).emit(EVENTS.participantLeft, participant(roomId));
+      joinedAt.get(roomId)?.delete(socket.id);
+      if (!members?.size) { presence.delete(roomId); joinedAt.delete(roomId); }
+      if (wasMember && !userPresent(members)) {
+        io.to(channel(roomId)).emit(EVENTS.participantLeft, participant(roomId));
+        publishRoomUsers(roomId); // el usuario ya no está: listado actualizado a quienes siguen
+      }
       publish(roomId);
     };
     /** Sale de la malla P2P de la sala y avisa a los demás peers para que cierren su RTCPeerConnection. */
@@ -217,7 +252,13 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       const wasPresent = userPresent(members);
       members.set(socket.id, identity);
       presence.set(id, members);
-      if (!wasPresent) io.to(channel(id)).emit(EVENTS.participantJoined, participant(id));
+      const times = joinedAt.get(id) ?? new Map<string, number>();
+      if (!times.has(socket.id)) times.set(socket.id, Date.now());
+      joinedAt.set(id, times);
+      if (!wasPresent) {
+        io.to(channel(id)).emit(EVENTS.participantJoined, participant(id));
+        publishRoomUsers(id); // usuario nuevo: listado actualizado a toda la sala
+      }
       publish(id);
       // Malla P2P: quien entra recibe los peers actuales y les envía la oferta; ellos reciben peer-joined.
       const self: Peer = { socketId: socket.id, userId: identity.uid, userName: identity.username };
@@ -225,7 +266,7 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       const peers = mesh.peers(id, socket.id);
       // Primero se une al canal y después se leen los perdidos: un mensaje que llegue en medio puede
       // venir en missed y también como new-message; el cliente descarta duplicados por id.
-      return { ...snapshot(id), socketId: socket.id, peers, iceServers, missed: await missedMessages(id, payload?.lastMessageId) };
+      return { ...snapshot(id), participants: roomUsers(id), socketId: socket.id, peers, iceServers, missed: await missedMessages(id, payload?.lastMessageId) };
     });
 
     register(["room:leave"], async payload => {
@@ -248,6 +289,13 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       const message = toMessagePayload(saved);
       io.to(channel(id)).emit(EVENTS.newMessage, message);
       return message;
+    });
+
+    // get-room-users { roomId }: listado actual a pedido (por ejemplo, al volver a mostrar la pantalla).
+    register([EVENTS.getRoomUsers], async payload => {
+      const id = roomId(payload);
+      if (!joined.has(id)) throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala para ver quién está conectado.");
+      return roomUsers(id);
     });
 
     // --- WebRTC (T-03 · BE-01): el servidor reenvía la señal solo al peer indicado de la misma sala ---
@@ -290,6 +338,7 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
    */
   const evictRoom = (roomId: string) => {
     presence.delete(roomId);
+    joinedAt.delete(roomId);
     mesh.deleteRoom(roomId); // room-deleted ya avisa a los clientes que cierren sus conexiones P2P
     for (const socket of io.of("/").sockets.values()) (socket.data.joined as Set<string> | undefined)?.delete(roomId);
   };

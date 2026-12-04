@@ -29,6 +29,8 @@ El cliente conecta con `io(URL_REALTIME, { auth: { token: firebaseIdToken } })`.
 | participant-joined | Servidor a la sala | {roomId,userId,userName}; un usuario que no estaba entra (no se repite al reentrar ni con otra pestaña) |
 | participant-left | Servidor a la sala | {roomId,userId,userName}; se va la última conexión del usuario (room:leave o desconexión) |
 | new-message | Servidor a la sala | {id,roomId,userId,userName,text,createdAt}; createdAt ISO 8601 de Firestore; incluye al emisor; solo después de guardar |
+| room-users | Servidor a la sala | {roomId,users:[{userId,userName,connections,joinedAt}],count}; listado de usuarios conectados al entrar o salir alguien (ver «Usuarios conectados») |
+| get-room-users | Cliente | {roomId}; ack con el listado actual (room-users) |
 | presence:update | Servidor a la sala | {roomId,users:[{uid,username,connections}],count}; count cuenta usuarios únicos |
 | realtime:error | Servidor al cliente | Resultado de error cuando no se proporciona callback de ack |
 | connect_error | Socket.IO al cliente | Error de autenticación; data.code UNAUTHORIZED |
@@ -95,6 +97,24 @@ Comportamiento:
 - **El cliente** debe escuchar `room-deleted`, avisar a la persona («La sala <roomName> fue eliminada por su anfitrión») y volver a `/salas`. Con `room-updated` solo actualiza el nombre en pantalla.
 - **Si la sala no tiene sockets**, no se emite nada y no falla.
 - **Si el listener se cae**, se reintenta con espera creciente (1 s, 2 s, 4 s… hasta 30 s). Cada caída deja un log `[room-watcher]` con el código del error y el número de reintento, nunca datos de las salas ni credenciales. Al recuperarse, compara el estado completo con lo conocido y emite los renombres o eliminaciones ocurridos durante la caída.
+
+## Usuarios conectados (US-09 · BE-04)
+
+| Evento | Quién lo envía / recibe | Datos |
+| --- | --- | --- |
+| `room-users` | Servidor → todos los sockets de la sala, incluido quien entra | `{ roomId, users: [{ userId, userName, connections, joinedAt }], count }` |
+| `get-room-users` | Cliente → servidor | `{ roomId }`; ack `{ ok: true, data: <room-users> }`; errores `INVALID_ROOM`, `NOT_IN_ROOM`, `UNAUTHORIZED`, `BUSY` |
+
+- **Cuándo se emite:** cuando entra un usuario que no estaba en la sala y cuando se va la última conexión de un usuario (con `room:leave` o al desconectarse). Abrir otra pestaña o repetir `join-room` no lo emite, porque el listado no cambia.
+- **Contenido:** un elemento por usuario, ordenados por hora de entrada. `connections` cuenta sus pestañas; `joinedAt` (ISO 8601) es la entrada de su conexión más antigua que sigue en la sala. `count` = usuarios únicos.
+- **Al entrar:** el ack de `join-room` trae el mismo listado en `participants`, así el cliente lo pinta sin esperar el evento.
+- **El cliente** reemplaza su lista completa con cada `room-users` (no hace falta sumar ni restar). `participant-joined` y `participant-left` siguen existiendo para mostrar avisos; `presence:update` se mantiene por compatibilidad.
+
+```js
+socket.on("room-users", ({ users, count }) => pintarConectados(users, count));
+const { data } = await socket.emitWithAck("join-room", { roomId });
+pintarConectados(data.participants.users, data.participants.count);
+```
 
 ## Videollamada WebRTC (T-03 · BE-01, BE-02 y BE-03)
 
