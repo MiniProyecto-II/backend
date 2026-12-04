@@ -22,3 +22,12 @@ services:
         sync: false
       - key: FIREBASE_PRIVATE_KEY
         sync: false
+      # Servidores ICE para WebRTC (T-03). Vacío = STUN público por defecto.
+      - key: ICE_STUN_URLS
+        sync: false
+      - key: ICE_TURN_URLS
+        sync: false
+      - key: ICE_TURN_USERNAME
+        sync: false
+      - key: ICE_TURN_CREDENTIAL
+        sync: false

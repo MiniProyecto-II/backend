@@ -1,4 +1,4 @@
-# Backend de tiempo real BE-02 a BE-04
+# Backend de tiempo real: salas, presencia, chat y señalización WebRTC
 
 Servicio independiente Node.js/TypeScript + Socket.IO. La API HTTP existente continúa con su propio proceso. Se reutilizan directamente los repositorios BE-01 de salas y mensajes mediante el workspace npm; no se duplica su lógica ni se permite acceso del navegador a Firestore.
 
@@ -34,8 +34,12 @@ El cliente conecta con `io(URL_REALTIME, { auth: { token: firebaseIdToken } })`.
 | connect_error | Socket.IO al cliente | Error de autenticación; data.code UNAUTHORIZED |
 | room-updated | Servidor a la sala | {roomId,name}; el anfitrión cambió el nombre de la sala |
 | room-deleted | Servidor a la sala | {roomId,roomName}; el anfitrión eliminó la sala; después el servidor saca a los sockets de la sala |
+| webrtc-offer / webrtc-answer / webrtc-ice-candidate | Cliente → servidor → un socket | Señalización WebRTC; ver «Videollamada WebRTC» |
+| webrtc-ice-servers | Cliente | Ack con {iceServers} |
+| peer-joined | Servidor a la sala (menos quien entra) | {roomId,socketId,userId,userName}; un socket entra a la malla P2P |
+| peer-left | Servidor a la sala | {roomId,socketId,userId,userName,reason}; un socket sale de la malla P2P |
 
-Los acknowledgements usan `{ok:true,data}` o `{ok:false,error:{code,message}}`. Códigos: INVALID_ROOM, ROOM_NOT_FOUND, NOT_IN_ROOM, INVALID_MESSAGE, UNAUTHORIZED, DISCONNECTED, BUSY, SERVICE_UNAVAILABLE. Una falla de escritura no emite new-message. Las operaciones de cada socket se serializan; se limita la cola a 32 y los paquetes a 32 KiB. La presencia agrupa pestañas de un mismo usuario y se limpia en desconexión.
+Los acknowledgements usan `{ok:true,data}` o `{ok:false,error:{code,message}}`. Códigos: INVALID_ROOM, ROOM_NOT_FOUND, NOT_IN_ROOM, INVALID_MESSAGE, PEER_NOT_FOUND, INVALID_SIGNAL, UNAUTHORIZED, DISCONNECTED, BUSY, SERVICE_UNAVAILABLE. Una falla de escritura no emite new-message. Las operaciones de cada socket se serializan; se limita la cola a 32 y los paquetes a 32 KiB. La presencia agrupa pestañas de un mismo usuario y se limpia en desconexión.
 
 ## Mensajería (US-10 · BE-05, BE-06 y BE-09)
 
@@ -91,6 +95,68 @@ Comportamiento:
 - **El cliente** debe escuchar `room-deleted`, avisar a la persona («La sala <roomName> fue eliminada por su anfitrión») y volver a `/salas`. Con `room-updated` solo actualiza el nombre en pantalla.
 - **Si la sala no tiene sockets**, no se emite nada y no falla.
 - **Si el listener se cae**, se reintenta con espera creciente (1 s, 2 s, 4 s… hasta 30 s). Cada caída deja un log `[room-watcher]` con el código del error y el número de reintento, nunca datos de las salas ni credenciales. Al recuperarse, compara el estado completo con lo conocido y emite los renombres o eliminaciones ocurridos durante la caída.
+
+## Videollamada WebRTC (T-03 · BE-01, BE-02 y BE-03)
+
+El servidor solo hace la señalización: reenvía ofertas SDP, respuestas y candidatos ICE entre sockets de la misma sala. El audio y el video viajan directo entre navegadores en una malla P2P (cada socket se conecta con todos los demás de la sala).
+
+**Servidores ICE (BE-02).** Se configuran con variables de entorno, en la API y en este servicio:
+
+| Variable | Uso |
+| --- | --- |
+| `ICE_STUN_URLS` | Lista separada por comas (`stun:` o `stuns:`). Vacía = `stun:stun.l.google.com:19302`. |
+| `ICE_TURN_URLS` | Lista separada por comas (`turn:` o `turns:`). Opcional, recomendada para redes con NAT estricto. |
+| `ICE_TURN_USERNAME`, `ICE_TURN_CREDENTIAL` | Obligatorias si hay `ICE_TURN_URLS`. |
+
+Si la configuración está incompleta o una URL no tiene el esquema correcto, el servicio no arranca. El cliente recibe la lista en el ack de `join-room` (`iceServers`), con el evento `webrtc-ice-servers` o con `GET /api/v1/rtc/ice-servers` de la API (documentado en Swagger, etiqueta WebRTC). Las credenciales TURN quedan visibles para cualquier usuario con sesión: usar un usuario TURN exclusivo para esta app.
+
+**Malla P2P (BE-03).**
+
+1. El cliente emite `join-room`. El ack trae, además de lo de siempre, `socketId` (el suyo), `peers` (`[{ socketId, userId, userName }]`, los demás sockets de la sala) e `iceServers`.
+2. **Quien entra crea la oferta** para cada elemento de `peers`. Los que ya estaban reciben `peer-joined` `{ roomId, socketId, userId, userName }`, preparan una RTCPeerConnection para ese socketId y esperan la oferta. Así nunca hay ofertas cruzadas, sin importar el orden de entrada.
+3. Al salir con `room:leave`, los demás reciben `peer-left` `{ roomId, socketId, userId, userName, reason: "left" }` y cierran la RTCPeerConnection de ese socketId.
+4. Repetir `join-room` desde el mismo socket no duplica el peer. Otra pestaña del mismo usuario es otro peer (tiene su propio socketId).
+5. Al eliminar la sala (`room-deleted`) se borra su malla; el cliente cierra todas sus conexiones.
+
+**Señalización (BE-01).** Cada mensaje va dirigido a un socket (`to`). El servidor valida que los dos sockets estén en la malla de esa sala y lo reenvía solo a ese socket, agregando quién lo envía.
+
+| Evento cliente → servidor | Datos | Lo recibe el socket `to` como |
+| --- | --- | --- |
+| `webrtc-offer` | `{ roomId, to, sdp: { type: "offer", sdp } }` | `webrtc-offer` `{ roomId, from, fromUserId, fromUserName, sdp }` |
+| `webrtc-answer` | `{ roomId, to, sdp: { type: "answer", sdp } }` | `webrtc-answer` `{ roomId, from, fromUserId, fromUserName, sdp }` |
+| `webrtc-ice-candidate` | `{ roomId, to, candidate }` (`candidate` = `RTCIceCandidateInit` o `null` al terminar) | `webrtc-ice-candidate` `{ roomId, from, fromUserId, fromUserName, candidate }` |
+| `webrtc-ice-servers` | `{}` | (solo ack) `{ iceServers }` |
+
+Ack: `{ ok: true, data: { to } }` o `{ ok: false, error }`. Códigos: `INVALID_ROOM`, `NOT_IN_ROOM` (quien envía no está en la sala), `PEER_NOT_FOUND` (el destino no está en esa sala, ya salió o es uno mismo), `INVALID_SIGNAL` (SDP de otro tipo, vacía o de más de 30000 caracteres; candidato mal formado), `UNAUTHORIZED`. Estos eventos no pasan por la cola de Firestore: responden de inmediato porque los candidatos llegan en ráfagas.
+
+Ejemplo de cliente:
+
+```js
+const pcs = new Map(); // socketId -> RTCPeerConnection
+const crearPc = (socketId, iceServers) => {
+  const pc = new RTCPeerConnection({ iceServers });
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  pc.onicecandidate = e => socket.emit("webrtc-ice-candidate", { roomId, to: socketId, candidate: e.candidate });
+  pc.ontrack = e => pintarVideo(socketId, e.streams[0]);
+  pcs.set(socketId, pc);
+  return pc;
+};
+const { data } = await socket.emitWithAck("join-room", { roomId });
+for (const peer of data.peers) {               // quien entra ofrece
+  const pc = crearPc(peer.socketId, data.iceServers);
+  await pc.setLocalDescription(await pc.createOffer());
+  socket.emit("webrtc-offer", { roomId, to: peer.socketId, sdp: pc.localDescription });
+}
+socket.on("webrtc-offer", async ({ from, sdp }) => {
+  const pc = pcs.get(from) ?? crearPc(from, data.iceServers);
+  await pc.setRemoteDescription(sdp);
+  await pc.setLocalDescription(await pc.createAnswer());
+  socket.emit("webrtc-answer", { roomId, to: from, sdp: pc.localDescription });
+});
+socket.on("webrtc-answer", ({ from, sdp }) => pcs.get(from)?.setRemoteDescription(sdp));
+socket.on("webrtc-ice-candidate", ({ from, candidate }) => pcs.get(from)?.addIceCandidate(candidate ?? undefined));
+socket.on("peer-left", ({ socketId }) => { pcs.get(socketId)?.close(); pcs.delete(socketId); quitarVideo(socketId); });
+```
 
 ## Docker
 

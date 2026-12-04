@@ -40,6 +40,20 @@ export const collaborationSchemas = {
   },
   CreateMessage: { type: "object", required: ["text"], properties: { text: { ...text, maxLength: 4000 } }, description: "El autor sale del token (userId) y del perfil (userName); se ignoran uid, username, userId y userName del cuerpo." },
   UpdateMessage: { type: "object", required: ["text"], properties: { text } },
+  IceServer: {
+    type: "object", required: ["urls"],
+    properties: {
+      urls: { type: "array", items: { type: "string" }, description: "URLs stun:, stuns:, turn: o turns:" },
+      username: { type: "string", description: "Solo en servidores TURN" },
+      credential: { type: "string", description: "Solo en servidores TURN" },
+    },
+    description: "Mismo formato que RTCIceServer del navegador.",
+  },
+  IceServersResponse: {
+    type: "object", required: ["iceServers"],
+    properties: { iceServers: { type: "array", items: ref("IceServer") } },
+    example: { iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }, { urls: ["turn:turn.ejemplo.com:3478?transport=udp", "turns:turn.ejemplo.com:5349"], username: "usuario-turn", credential: "clave-turn" }] },
+  },
   ApiError: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } },
 };
 
@@ -90,6 +104,14 @@ export const collaborationPaths = {
     patch: { tags: ["Mensajes"], operationId: "updateMessage", summary: "Actualizar texto de mensaje", description: routeSecurity, security: [{ bearerAuth: [] }], requestBody: body("UpdateMessage"), responses: { ...authErrors, "200": response("Mensaje actualizado", ref("Message")), "400": error("Texto inválido"), "404": error("MESSAGE_NOT_FOUND"), "500": error("Error interno") } },
     delete: { tags: ["Mensajes"], operationId: "deleteMessage", summary: "Eliminar mensaje", description: routeSecurity, security: [{ bearerAuth: [] }], responses: { ...authErrors, "204": response("Mensaje eliminado; cuerpo vacío"), "404": error("MESSAGE_NOT_FOUND"), "500": error("Error interno") } },
   },
+  "/api/v1/rtc/ice-servers": {
+    get: {
+      tags: ["WebRTC"], operationId: "getIceServers", summary: "Servidores ICE (STUN/TURN) para WebRTC (T-03)",
+      description: "Requiere Authorization Bearer con un ID token Firebase. Devuelve la lista para `new RTCPeerConnection({ iceServers })`. Se configura con variables de entorno: `ICE_STUN_URLS` (lista separada por comas, stun: o stuns:; si está vacía se usa stun:stun.l.google.com:19302), `ICE_TURN_URLS` (turn: o turns:, opcional), `ICE_TURN_USERNAME` e `ICE_TURN_CREDENTIAL` (obligatorias si hay TURN). Si la configuración es inválida, el servicio no arranca. backend-realtime entrega la misma lista en el ack de join-room y en el evento webrtc-ice-servers.",
+      security: [{ bearerAuth: [] }],
+      responses: { ...authErrors, "200": response("Servidores ICE configurados", ref("IceServersResponse")), "500": error("Error interno") },
+    },
+  },
 };
 
 export const realtimeContract = {
@@ -101,7 +123,7 @@ export const realtimeContract = {
     "send-message": { payload: { roomId: "string", text: "string (1..4000 caracteres después de trim)" }, alias: "message:send", ack: "{ ok: true, data: new-message }", order: "sesión → sala existe (ROOM_NOT_FOUND) → socket unido a esa sala (NOT_IN_ROOM) → texto (INVALID_MESSAGE)", errors: ["INVALID_ROOM", "ROOM_NOT_FOUND", "NOT_IN_ROOM", "INVALID_MESSAGE", "UNAUTHORIZED", "BUSY", "SERVICE_UNAVAILABLE"] },
     "room:leave": { payload: { roomId: "string" } },
   },
-  serverEvents: ["new-message", "participant-joined", "participant-left", "presence:update", "realtime:error", "room-updated", "room-deleted"],
+  serverEvents: ["new-message", "participant-joined", "participant-left", "presence:update", "realtime:error", "room-updated", "room-deleted", "peer-joined", "peer-left", "webrtc-offer", "webrtc-answer", "webrtc-ice-candidate"],
   participantEvents: {
     "participant-joined": { payload: { roomId: "string", userId: "string", userName: "string" }, recipients: "Sockets de esa sala, incluido quien entra", when: "Cuando un usuario que no estaba en la sala entra con join-room. Repetir join-room u otra pestaña del mismo usuario no lo emite de nuevo." },
     "participant-left": { payload: { roomId: "string", userId: "string", userName: "string" }, recipients: "Sockets que siguen en esa sala", when: "Cuando se va la última conexión del usuario en la sala (room:leave o desconexión). No se emite al eliminar la sala (para eso está room-deleted)." },
@@ -114,6 +136,24 @@ export const realtimeContract = {
     "room-updated": { payload: { roomId: "string", name: "string" }, recipients: "Sockets unidos a la sala (canal study-room:<roomId>)", when: "Cuando el anfitrión cambia el nombre (PUT o PATCH /api/v1/rooms/{roomId}). Si cambia otro campo, no se emite." },
     "room-deleted": { payload: { roomId: "string", roomName: "string" }, recipients: "Sockets unidos a la sala (canal study-room:<roomId>)", when: "Cuando el anfitrión elimina la sala (DELETE /api/v1/rooms/{roomId}). Después del aviso, el servidor saca a esos sockets de la sala; el cliente debe volver al dashboard." },
     source: "backend-realtime escucha la colección rooms de Firestore (onSnapshot); no emite nada al arrancar.",
+  },
+  webrtc: {
+    description: "Señalización WebRTC en malla P2P (T-03). El servidor solo reenvía ofertas, respuestas y candidatos ICE entre sockets de la misma sala; el audio y el video viajan directo entre navegadores.",
+    iceServers: "Vienen en el ack de join-room (iceServers), en el evento webrtc-ice-servers y en GET /api/v1/rtc/ice-servers. Variables: ICE_STUN_URLS, ICE_TURN_URLS, ICE_TURN_USERNAME, ICE_TURN_CREDENTIAL.",
+    mesh: "Al entrar con join-room, el ack trae peers (los demás sockets de la sala). Quien entra crea una oferta para cada peer; los que ya estaban reciben peer-joined y esperan la oferta. Así no hay ofertas cruzadas y funciona sin importar el orden de entrada o salida.",
+    clientEvents: {
+      "webrtc-offer": { payload: { roomId: "string", to: "string (socketId del peer)", sdp: "{ type: 'offer', sdp: string }" }, ack: "{ ok: true, data: { to } }", errors: ["INVALID_ROOM", "NOT_IN_ROOM", "PEER_NOT_FOUND", "INVALID_SIGNAL", "UNAUTHORIZED"] },
+      "webrtc-answer": { payload: { roomId: "string", to: "string", sdp: "{ type: 'answer', sdp: string }" }, ack: "{ ok: true, data: { to } }", errors: ["INVALID_ROOM", "NOT_IN_ROOM", "PEER_NOT_FOUND", "INVALID_SIGNAL", "UNAUTHORIZED"] },
+      "webrtc-ice-candidate": { payload: { roomId: "string", to: "string", candidate: "{ candidate, sdpMid?, sdpMLineIndex?, usernameFragment? } | null (fin de candidatos)" }, ack: "{ ok: true, data: { to } }", errors: ["INVALID_ROOM", "NOT_IN_ROOM", "PEER_NOT_FOUND", "INVALID_SIGNAL", "UNAUTHORIZED"] },
+      "webrtc-ice-servers": { payload: {}, ack: "{ ok: true, data: { iceServers } }" },
+    },
+    serverEvents: {
+      "webrtc-offer": { payload: { roomId: "string", from: "string (socketId)", fromUserId: "string", fromUserName: "string", sdp: "object" }, recipients: "Solo el socket indicado en to" },
+      "webrtc-answer": { payload: { roomId: "string", from: "string", fromUserId: "string", fromUserName: "string", sdp: "object" }, recipients: "Solo el socket indicado en to" },
+      "webrtc-ice-candidate": { payload: { roomId: "string", from: "string", fromUserId: "string", fromUserName: "string", candidate: "object | null" }, recipients: "Solo el socket indicado en to" },
+      "peer-joined": { payload: { roomId: "string", socketId: "string", userId: "string", userName: "string" }, recipients: "Los demás sockets de la sala", when: "Un socket entra a la malla con join-room (no se repite si vuelve a emitir join-room)." },
+      "peer-left": { payload: { roomId: "string", socketId: "string", userId: "string", userName: "string", reason: "left" }, recipients: "Los demás sockets de la sala", when: "Un socket sale con room:leave. El cliente cierra la RTCPeerConnection de ese socketId." },
+    },
   },
   acknowledgement: "{ok:true,data} | {ok:false,error:{code,message}}",
 };
