@@ -1,8 +1,11 @@
 import "dotenv/config";
+import { readIceServers, type IceServer } from "../../src/config/iceServers";
 
 export interface RealtimeConfig {
   port: number;
   corsOrigins: string[];
+  /** Servidores STUN/TURN para WebRTC (T-03 · BE-02). Si falta, se usa el STUN público por defecto. */
+  iceServers?: IceServer[];
 }
 
 export function readConfig(values: NodeJS.ProcessEnv = process.env): RealtimeConfig {
@@ -19,5 +22,5 @@ export function readConfig(values: NodeJS.ProcessEnv = process.env): RealtimeCon
       throw new Error("CORS_ORIGINS solo admite orígenes exactos HTTPS de Vercel y http://localhost:5173.");
     }
   }
-  return { port, corsOrigins };
+  return { port, corsOrigins, iceServers: readIceServers(values) };
 }

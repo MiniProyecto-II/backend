@@ -4,6 +4,7 @@ import baseRoutes from "./baseRoutes";
 import userRoutes from "./userRoutes";
 import roomRoutes from "./roomRoutes";
 import messageRoutes from "./messageRoutes";
+import rtcRoutes from "./rtcRoutes";
 import { requireAuth } from "../middlewares/authMiddleware";
 
 const router = Router();
@@ -32,5 +33,8 @@ router.use("/api/v1/rooms", roomRoutes);
 
 // Rutas de mensajes dentro de cada sala
 router.use("/api/v1/rooms", messageRoutes);
+
+// Servidores ICE (STUN/TURN) para WebRTC (T-03 · BE-02)
+router.use("/api/v1/rtc", requireAuth, rtcRoutes);
 
 export default router;

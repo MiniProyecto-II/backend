@@ -11,7 +11,7 @@ export const swaggerSpec = swaggerJsdoc({
     openapi: "3.0.3",
     info: {
       title: "Salón de Estudio Colaborativo - API",
-      version: "1.2.0",
+      version: "1.3.0",
       description: [
         "Identidad, salas y mensajes persistidos (BE-01 a BE-04, TS-02).",
         "**Tiempo real:** [https://miniproyecto-realtime.onrender.com](https://miniproyecto-realtime.onrender.com). Estado: [/health](https://miniproyecto-realtime.onrender.com/health).",
@@ -19,6 +19,7 @@ export const swaggerSpec = swaggerJsdoc({
         "**Historial (US-11):** `GET /api/v1/rooms/{roomId}/messages?limit=&before=` devuelve páginas de hasta 100 mensajes (50 por defecto) en orden cronológico ascendente; con `before` se pide la página anterior a un mensaje. `participant-joined` `{ roomId, userId, userName }` y `participant-left` `{ roomId, userId, userName }` avisan a la sala cuando alguien entra o se va.",
         "**Mensajería (US-10, SCRUM-261):** `send-message` `{ roomId, text }` valida en orden sesión, sala existente (`ROOM_NOT_FOUND`), socket unido a esa sala (`NOT_IN_ROOM`) y texto de 1 a 4000 caracteres tras trim (`INVALID_MESSAGE`); responde por ack `{ ok: true, data }` o `{ ok: false, error: { code, message } }`. El servidor guarda el mensaje (userId del token, userName del perfil, createdAt de Firestore) y solo entonces emite `new-message` `{ id, roomId, userId, userName, text, createdAt }` (createdAt ISO 8601) a los sockets de esa sala, nunca a otras. `join-room` `{ roomId, lastMessageId? }` une al socket a la sala y devuelve en el ack `missed`: los mensajes posteriores a lastMessageId (máx. 200, orden ascendente) o, si no viene o no es de esa sala, los últimos 50. Sirve para reconectar con un ID token renovado sin duplicar presencia. Otros códigos: `INVALID_ROOM`, `UNAUTHORIZED`, `BUSY` (más de 32 solicitudes en cola) y `SERVICE_UNAVAILABLE`.",
         "**Ciclo de vida de salas (SCRUM-258):** `room-updated` `{ roomId, name }` se emite a los sockets de la sala cuando el anfitrión la renombra. `room-deleted` `{ roomId, roomName }` se emite a los sockets de la sala cuando el anfitrión la elimina; después el servidor los saca de la sala y el cliente debe volver al dashboard. Ambos los produce backend-realtime escuchando la colección `rooms` de Firestore, sin endpoints internos.",
+        "**WebRTC (T-03):** señalización en malla P2P sobre Socket.IO. Cliente: `webrtc-offer` `{ roomId, to, sdp }`, `webrtc-answer` `{ roomId, to, sdp }`, `webrtc-ice-candidate` `{ roomId, to, candidate }` y `webrtc-ice-servers`. El servidor reenvía cada mensaje solo al socket `to`, si los dos están en la misma sala, agregando `from`, `fromUserId` y `fromUserName`. El ack de `join-room` trae `peers` (los demás sockets de la sala) e `iceServers`; quien entra crea la oferta para cada peer y los que ya estaban reciben `peer-joined`. Al salir con `room:leave` se emite `peer-left`. Los servidores STUN/TURN se configuran con `ICE_STUN_URLS`, `ICE_TURN_URLS`, `ICE_TURN_USERNAME` e `ICE_TURN_CREDENTIAL` y también se consultan en `GET /api/v1/rtc/ice-servers`.",
         "Los eventos Socket.IO no son endpoints REST y no se ejecutan con Try it out. Los endpoints HTTP de salas y mensajes se documentan según sus validaciones y seguridad actuales.",
       ].join("\n\n"),
     },
@@ -26,7 +27,7 @@ export const swaggerSpec = swaggerJsdoc({
       { url: "/", description: "API que está sirviendo este Swagger" },
       { url: "https://backend-1-s7a1.onrender.com", description: "API en Render" },
     ],
-    tags: [{ name: "Salas", description: "CRUD HTTP de salas BE-01" }, { name: "Mensajes", description: "Historial y CRUD HTTP de mensajes BE-01" }],
+    tags: [{ name: "Salas", description: "CRUD HTTP de salas BE-01" }, { name: "Mensajes", description: "Historial y CRUD HTTP de mensajes BE-01" }, { name: "WebRTC", description: "Configuración ICE (STUN/TURN) para las videollamadas P2P" }],
     components: {
       schemas: collaborationSchemas,
       securitySchemes: {

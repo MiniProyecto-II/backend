@@ -5,6 +5,8 @@ import type { RealtimeConfig } from "./config";
 import type { getRoomById } from "../../src/repositories/roomRepository";
 import type { createMessage, getLatestMessages, getMessagesAfter } from "../../src/repositories/messageRepository";
 import { MESSAGE_TEXT_MAX_LENGTH, toMessageResponse, type MessageResponse } from "../../src/models/message";
+import { readIceServers } from "../../src/config/iceServers";
+import { PeerMesh, type Peer } from "./mesh";
 
 export interface Identity { uid: string; username: string; expiresAt: number }
 export interface Dependencies {
@@ -22,6 +24,13 @@ export const EVENTS = {
   newMessage: "new-message",
   participantJoined: "participant-joined",
   participantLeft: "participant-left",
+  // WebRTC (T-03): señalización y malla P2P
+  webrtcOffer: "webrtc-offer",
+  webrtcAnswer: "webrtc-answer",
+  webrtcIceCandidate: "webrtc-ice-candidate",
+  webrtcIceServers: "webrtc-ice-servers",
+  peerJoined: "peer-joined",
+  peerLeft: "peer-left",
 } as const;
 const LEGACY_ALIASES = { [EVENTS.joinRoom]: "room:join", [EVENTS.sendMessage]: "message:send" } as const;
 
@@ -39,6 +48,15 @@ export interface ParticipantPayload { roomId: string; userId: string; userName: 
 
 /** Canal de Socket.IO de cada sala. También lo usa roomWatcher para avisar de cambios en la sala. */
 export const roomChannel = (roomId: string) => `study-room:${roomId}`;
+
+/** Payload de peer-joined. */
+export type PeerPayload = Peer & { roomId: string };
+/** Payload de peer-left. reason: "left" (room:leave). */
+export type PeerLeftPayload = PeerPayload & { reason: string };
+
+/** Límites de la señalización: una SDP de audio y video ronda 3-10 KB; el paquete total no pasa de 32 KiB. */
+export const SDP_MAX_LENGTH = 30000;
+export const ICE_CANDIDATE_MAX_LENGTH = 2000;
 class EventError extends Error {
   constructor(public code: string, message: string) { super(message); }
 }
@@ -51,6 +69,32 @@ function validLastMessageId(value: unknown): string | undefined {
   return id;
 }
 
+/** Valida { type, sdp } y devuelve solo esos campos. */
+function validSdp(value: any, type: "offer" | "answer") {
+  if (!value || typeof value !== "object" || value.type !== type || typeof value.sdp !== "string" ||
+      !value.sdp.trim() || value.sdp.length > SDP_MAX_LENGTH) {
+    throw new EventError("INVALID_SIGNAL", `Envía una descripción SDP de tipo ${type} válida.`);
+  }
+  return { type, sdp: value.sdp as string };
+}
+
+/** Valida un RTCIceCandidateInit (o null = fin de candidatos) y devuelve solo sus campos conocidos. */
+function validCandidate(value: any) {
+  if (value === null) return null;
+  const optionalText = (v: unknown) => v === undefined || v === null || (typeof v === "string" && v.length <= 256);
+  if (!value || typeof value !== "object" || typeof value.candidate !== "string" || value.candidate.length > ICE_CANDIDATE_MAX_LENGTH ||
+      !optionalText(value.sdpMid) || !optionalText(value.usernameFragment) ||
+      !(value.sdpMLineIndex === undefined || value.sdpMLineIndex === null || (Number.isInteger(value.sdpMLineIndex) && value.sdpMLineIndex >= 0 && value.sdpMLineIndex < 1024))) {
+    throw new EventError("INVALID_SIGNAL", "Envía un candidato ICE válido.");
+  }
+  return {
+    candidate: value.candidate as string,
+    sdpMid: value.sdpMid ?? null,
+    sdpMLineIndex: value.sdpMLineIndex ?? null,
+    ...(value.usernameFragment != null ? { usernameFragment: value.usernameFragment as string } : {}),
+  };
+}
+
 export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies) {
   const http = createHttpServer();
   const allowed = (origin?: string) => !origin || config.corsOrigins.includes(origin);
@@ -60,6 +104,9 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     maxHttpBufferSize: 32768,
   });
   const presence = new Map<string, Map<string, Identity>>();
+  // Malla P2P por sala (T-03 · BE-03) y servidores ICE (T-03 · BE-02).
+  const mesh = new PeerMesh();
+  const iceServers = config.iceServers ?? readIceServers({});
   const channel = roomChannel;
   const snapshot = (roomId: string) => {
     const users = new Map<string, { uid: string; username: string; connections: number }>();
@@ -104,6 +151,28 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       if (wasMember && !userPresent(members)) io.to(channel(roomId)).emit(EVENTS.participantLeft, participant(roomId));
       publish(roomId);
     };
+    /** Sale de la malla P2P de la sala y avisa a los demás peers para que cierren su RTCPeerConnection. */
+    const leaveMesh = (roomId: string, reason: string) => {
+      const peer = mesh.remove(roomId, socket.id);
+      if (peer) socket.to(channel(roomId)).emit(EVENTS.peerLeft, { roomId, ...peer, reason } satisfies PeerLeftPayload);
+    };
+    /**
+     * Señalización WebRTC: respuesta inmediata, sin la cola de Firestore, porque los candidatos ICE
+     * llegan en ráfagas. Ack { ok, data | error } o realtime:error si no hay callback.
+     */
+    function registerSignal(name: string, action: (payload: any) => unknown) {
+      socket.on(name, (payload: unknown, ack?: (result: unknown) => void) => {
+        const respond = (result: unknown) => typeof ack === "function" ? ack(result) : socket.emit("realtime:error", result);
+        try {
+          if (!socket.connected || identity.expiresAt <= Date.now()) throw new EventError("UNAUTHORIZED", "Tu sesión expiró. Vuelve a iniciar sesión.");
+          respond({ ok: true, data: action(payload) });
+        } catch (error) {
+          respond({ ok: false, error: error instanceof EventError
+            ? { code: error.code, message: error.message }
+            : { code: "SERVICE_UNAVAILABLE", message: "No se pudo completar la operación. Intenta nuevamente." } });
+        }
+      });
+    }
     /** Registra un evento (y sus alias) con cola por socket, límite BUSY y ack { ok, data | error }. */
     function register(names: string[], action: (payload: any) => Promise<unknown>) {
       const handler = (payload: unknown, ack?: (result: unknown) => void) => {
@@ -150,13 +219,18 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       presence.set(id, members);
       if (!wasPresent) io.to(channel(id)).emit(EVENTS.participantJoined, participant(id));
       publish(id);
+      // Malla P2P: quien entra recibe los peers actuales y les envía la oferta; ellos reciben peer-joined.
+      const self: Peer = { socketId: socket.id, userId: identity.uid, userName: identity.username };
+      if (mesh.add(id, self).added) socket.to(channel(id)).emit(EVENTS.peerJoined, { roomId: id, ...self } satisfies PeerPayload);
+      const peers = mesh.peers(id, socket.id);
       // Primero se une al canal y después se leen los perdidos: un mensaje que llegue en medio puede
       // venir en missed y también como new-message; el cliente descarta duplicados por id.
-      return { ...snapshot(id), missed: await missedMessages(id, payload?.lastMessageId) };
+      return { ...snapshot(id), socketId: socket.id, peers, iceServers, missed: await missedMessages(id, payload?.lastMessageId) };
     });
 
     register(["room:leave"], async payload => {
       const id = roomId(payload);
+      leaveMesh(id, "left");
       await socket.leave(channel(id));
       remove(id);
       return { roomId: id };
@@ -176,6 +250,35 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       return message;
     });
 
+    // --- WebRTC (T-03 · BE-01): el servidor reenvía la señal solo al peer indicado de la misma sala ---
+    /** Valida sala, que ambos sockets estén en su malla, y devuelve el socket destino. */
+    function signalTarget(payload: any) {
+      const id = roomId(payload);
+      if (!mesh.get(id, socket.id)) throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala antes de iniciar la llamada.");
+      const to = typeof payload?.to === "string" ? payload.to : "";
+      const target = to && to !== socket.id && mesh.get(id, to) ? io.of("/").sockets.get(to) : undefined;
+      if (!target) throw new EventError("PEER_NOT_FOUND", "El participante ya no está en la sala.");
+      return { id, to, target };
+    }
+    const from = (id: string) => ({ roomId: id, from: socket.id, fromUserId: identity.uid, fromUserName: identity.username });
+
+    registerSignal(EVENTS.webrtcOffer, payload => {
+      const { id, to, target } = signalTarget(payload);
+      target.emit(EVENTS.webrtcOffer, { ...from(id), sdp: validSdp(payload.sdp, "offer") });
+      return { to };
+    });
+    registerSignal(EVENTS.webrtcAnswer, payload => {
+      const { id, to, target } = signalTarget(payload);
+      target.emit(EVENTS.webrtcAnswer, { ...from(id), sdp: validSdp(payload.sdp, "answer") });
+      return { to };
+    });
+    registerSignal(EVENTS.webrtcIceCandidate, payload => {
+      const { id, to, target } = signalTarget(payload);
+      target.emit(EVENTS.webrtcIceCandidate, { ...from(id), candidate: validCandidate(payload.candidate) });
+      return { to };
+    });
+    registerSignal(EVENTS.webrtcIceServers, () => ({ iceServers }));
+
     socket.on("disconnect", () => {
       clearTimeout(timer);
       for (const id of [...joined]) remove(id);
@@ -187,7 +290,8 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
    */
   const evictRoom = (roomId: string) => {
     presence.delete(roomId);
+    mesh.deleteRoom(roomId); // room-deleted ya avisa a los clientes que cierren sus conexiones P2P
     for (const socket of io.of("/").sockets.values()) (socket.data.joined as Set<string> | undefined)?.delete(roomId);
   };
-  return { http, io, evictRoom, close: () => new Promise<void>(resolve => io.close(() => resolve())) };
+  return { http, io, evictRoom, mesh, close: () => new Promise<void>(resolve => io.close(() => resolve())) };
 }
