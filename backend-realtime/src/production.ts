@@ -1,6 +1,6 @@
 import { verifyFirebaseIdToken } from "../../src/services/firebaseTokenVerifier";
 import { findUserByUid } from "../../src/repositories/userRepository";
-import { getRoomById } from "../../src/repositories/roomRepository";
+import { addRoomMember, getRoomById } from "../../src/repositories/roomRepository";
 import { createMessage, getLatestMessages, getMessagesAfter } from "../../src/repositories/messageRepository";
 import { getDb } from "../../src/config/firebase";
 import type { Dependencies } from "./realtime";
@@ -14,6 +14,7 @@ export const productionDependencies: Dependencies = {
     return { uid: decoded.uid, username: profile.username, expiresAt: decoded.exp * 1000 };
   },
   getRoomById,
+  addRoomMember,
   createMessage,
   getMessagesAfter,
   getLatestMessages,

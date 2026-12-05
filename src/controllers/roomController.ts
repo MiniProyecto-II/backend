@@ -25,14 +25,14 @@ export async function createRoom(
   }
 }
 
-// Consultar todas las salas
-export async function getAllRooms(
-  _req: Request,
+// Mis salas: solo las que el usuario del token creó o en las que entró
+export async function getMyRooms(
+  req: Request,
   res: Response,
   next: NextFunction
 ) {
   try {
-    const rooms = await roomService.getAllRooms();
+    const rooms = await roomService.getMyRooms(requesterUid(req));
     res.status(200).json(rooms);
   } catch (error) {
     next(error);
@@ -64,6 +64,20 @@ export async function joinRoom(
   try {
     requesterUid(req);
     const room = await roomService.getRoomForJoin(req.params.roomId);
+    res.status(200).json(room);
+  } catch (error) {
+    next(error);
+  }
+}
+
+// Unirse a una sala por su ID: la valida y guarda al usuario del token como miembro.
+export async function joinRoomAsMember(
+  req: Request,
+  res: Response,
+  next: NextFunction
+) {
+  try {
+    const room = await roomService.joinRoomAsMember(requesterUid(req), req.params.roomId);
     res.status(200).json(room);
   } catch (error) {
     next(error);

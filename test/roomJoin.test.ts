@@ -38,13 +38,13 @@ function simular() {
   });
   mock.method(repo, "getRoomById", async (id: string) => id === "sala-1" ? sala() : null);
   // Escrituras: el endpoint de ingreso no debe llamar a ninguna.
-  for (const write of ["createRoom", "updateRoom", "deleteRoom"] as const) {
+  for (const write of ["createRoom", "updateRoom", "deleteRoom", "addRoomMember"] as const) {
     mock.method(repo, write, async () => { throw new Error(`${write} no debe llamarse`); });
   }
 }
 const llamadas = (fn: unknown) => (fn as any).mock.calls.map((c: any) => c.arguments[0]);
 const sinEscrituras = () => {
-  for (const write of ["createRoom", "updateRoom", "deleteRoom"] as const) assert.equal((repo[write] as any).mock.callCount(), 0, write);
+  for (const write of ["createRoom", "updateRoom", "deleteRoom", "addRoomMember"] as const) assert.equal((repo[write] as any).mock.callCount(), 0, write);
 };
 
 async function unirse(path: string, token?: string) {
@@ -109,7 +109,6 @@ test("las rutas vecinas no chocan: /rooms/:roomId sigue devolviendo la sala comp
   simular();
   const completa = await unirse("sala-1", "invitado");
   assert.equal(completa.status, 200); assert.equal(completa.json.ownerUsername, "anfitrion");
-  const ruta = await fetch(`${base}/api/v1/rooms/sala-1/join`, { method: "POST", headers: { Authorization: "Bearer invitado" } });
-  assert.equal(ruta.status, 404, "solo existe GET /join");
+  // POST /join (Mis salas) sí existe ahora y guarda la membresía: está probado en misSalas.test.ts.
   sinEscrituras();
 });
