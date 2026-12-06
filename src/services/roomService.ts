@@ -83,9 +83,12 @@ export async function createRoom(ownerUid: string, data: unknown): Promise<Room>
   });
 }
 
-/** Obtener todas las salas. */
-export async function getAllRooms() {
-  return repo.getAllRooms();
+/**
+ * Mis salas: solo las que el usuario creó o en las que entró. El uid sale del token
+ * (nunca de la petición).
+ */
+export async function getMyRooms(requesterUid: string): Promise<Room[]> {
+  return repo.getRoomsForUser(requesterUid);
 }
 
 /** Obtener una sala por ID. */
@@ -101,13 +104,32 @@ export async function getRoomById(roomId: string) {
  * sala inexistente (404 ROOM_NOT_FOUND), para no dar pistas ni provocar un 500. La sala no tiene
  * un campo de estado (abierta/cerrada), así que solo se valida que exista.
  */
-export async function getRoomForJoin(roomId: unknown): Promise<RoomJoinInfo> {
-  const notFound = () => new AppError(404, "ROOM_NOT_FOUND", "Sala no encontrada.");
-  const id = typeof roomId === "string" ? roomId.trim() : "";
-  if (!id || !isValidFirestoreId(id)) throw notFound();
+const joinNotFound = () => new AppError(404, "ROOM_NOT_FOUND", "Sala no encontrada.");
 
+/** ID para entrar por ID: vacío o inválido para Firestore responde como sala inexistente. */
+function validateJoinId(roomId: unknown): string {
+  const id = typeof roomId === "string" ? roomId.trim() : "";
+  if (!id || !isValidFirestoreId(id)) throw joinNotFound();
+  return id;
+}
+
+export async function getRoomForJoin(roomId: unknown): Promise<RoomJoinInfo> {
+  const room = await repo.getRoomById(validateJoinId(roomId));
+  if (!room) throw joinNotFound();
+
+  return { id: room.id, name: room.name, hostId: room.ownerUid };
+}
+
+/**
+ * Unirse a una sala por su ID (Mis salas): valida como getRoomForJoin y registra al usuario
+ * del token como miembro (arrayUnion, sin duplicar). Nunca crea la sala: si no existe, o se
+ * elimina en medio, responde 404.
+ */
+export async function joinRoomAsMember(requesterUid: string, roomId: unknown): Promise<RoomJoinInfo> {
+  const id = validateJoinId(roomId);
   const room = await repo.getRoomById(id);
-  if (!room) throw notFound();
+  if (!room) throw joinNotFound();
+  if (!await repo.addRoomMember(id, requesterUid)) throw joinNotFound();
 
   return { id: room.id, name: room.name, hostId: room.ownerUid };
 }

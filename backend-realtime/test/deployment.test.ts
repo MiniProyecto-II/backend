@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { swaggerSpec } from "../../src/docs/swagger";
 
-test("OpenAPI resuelve referencias y exige sesión en las doce operaciones de salas y mensajes", () => {
+test("OpenAPI resuelve referencias y exige sesión en las trece operaciones de salas y mensajes", () => {
   const spec = swaggerSpec as any;
   const resolveReferences = (value: any): void => {
     if (!value || typeof value !== "object") return;
@@ -24,7 +24,7 @@ test("OpenAPI resuelve referencias y exige sesión en las doce operaciones de sa
       operations++;
     }
   }
-  assert.equal(operations, 12);
+  assert.equal(operations, 13); // + POST /rooms/{roomId}/join (Mis salas)
   assert.equal(spec["x-socketio"].url, "https://miniproyecto-realtime.onrender.com");
   assert.equal(spec["x-socketio"].auth.location, "handshake.auth.token");
 });
