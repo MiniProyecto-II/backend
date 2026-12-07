@@ -23,7 +23,7 @@ El cliente conecta con `io(URL_REALTIME, { auth: { token: firebaseIdToken } })`.
 
 | Evento | Emisor | Datos |
 | --- | --- | --- |
-| join-room (alias room:join) | Cliente | {roomId,lastMessageId?}; ack con usuarios presentes y `missed` (ver «Mensajería») |
+| join-room (alias room:join) | Cliente | {roomId,lastMessageId?}; ack con usuarios presentes y `missed` (ver «Mensajería»). La primera vez que un socket entra, guarda al usuario del token como miembro de la sala (`memberUids`, «Mis salas») con `update` + `arrayUnion`: no crea la sala y, si falla, no impide la entrada |
 | room:leave | Cliente | {roomId}; ack de salida idempotente |
 | send-message (alias message:send) | Cliente | {roomId,text}; ver «Mensajería» |
 | participant-joined | Servidor a la sala | {roomId,userId,userName}; un usuario que no estaba entra (no se repite al reentrar ni con otra pestaña) |
@@ -124,11 +124,11 @@ El servidor solo hace la señalización: reenvía ofertas SDP, respuestas y cand
 
 | Variable | Uso |
 | --- | --- |
-| `ICE_STUN_URLS` | Lista separada por comas (`stun:` o `stuns:`). Vacía = `stun:stun.l.google.com:19302`. |
+| `ICE_STUN_URLS` | Lista separada por comas (`stun:` o `stuns:`). Opcional. |
 | `ICE_TURN_URLS` | Lista separada por comas (`turn:` o `turns:`). Opcional, recomendada para redes con NAT estricto. |
 | `ICE_TURN_USERNAME`, `ICE_TURN_CREDENTIAL` | Obligatorias si hay `ICE_TURN_URLS`. |
 
-Si la configuración está incompleta o una URL no tiene el esquema correcto, el servicio no arranca. El cliente recibe la lista en el ack de `join-room` (`iceServers`), con el evento `webrtc-ice-servers` o con `GET /api/v1/rtc/ice-servers` de la API (documentado en Swagger, etiqueta WebRTC). Las credenciales TURN quedan visibles para cualquier usuario con sesión: usar un usuario TURN exclusivo para esta app.
+No hay servidores por defecto: si no se configura ninguno, `iceServers` es `[]` y el servicio registra una advertencia al arrancar (sin URLs ni credenciales). Si la configuración está incompleta o una URL no tiene el esquema correcto, el servicio no arranca. El cliente recibe la lista en el ack de `join-room` (`iceServers`), con el evento `webrtc-ice-servers` o con `GET /api/v1/rtc/ice-servers` de la API (documentado en Swagger, etiqueta WebRTC). Las credenciales TURN quedan visibles para cualquier usuario con sesión: usar un usuario TURN exclusivo para esta app.
 
 **Malla P2P (BE-03).**
 

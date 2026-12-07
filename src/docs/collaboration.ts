@@ -27,9 +27,10 @@ export const collaborationSchemas = {
   Room: {
     type: "object", required: ["id", "name", "ownerUid", "ownerUsername", "createdAt", "updatedAt"],
     properties: { id: { type: "string" }, name: text, ownerUid: text, ownerUsername: text, createdAt: ref("FirestoreTimestamp"), updatedAt: ref("FirestoreTimestamp") },
+    description: "La membresía (quién creó la sala o entró en ella) se guarda solo en Firestore y nunca se devuelve.",
   },
-  CreateRoom: { type: "object", required: ["name"], properties: { name: roomName }, description: "El anfitrión sale del token y de su perfil; ownerUid y ownerUsername enviados en el cuerpo se ignoran." },
-  UpdateRoom: { type: "object", required: ["name"], properties: { name: roomName } },
+  CreateRoom: { type: "object", required: ["name"], properties: { name: roomName }, description: "El anfitrión sale del token y de su perfil y queda como primer miembro; ownerUid, ownerUsername, memberUids o cualquier otro campo del cuerpo se ignoran." },
+  UpdateRoom: { type: "object", required: ["name"], properties: { name: roomName }, description: "Solo se cambia el nombre; ownerUid, memberUids o cualquier otro campo del cuerpo se ignoran." },
   RoomJoin: { type: "object", required: ["id", "name", "hostId"], additionalProperties: false, properties: { id: { type: "string" }, name: { type: "string" }, hostId: { type: "string", description: "uid del anfitrión (ownerUid de la sala)" } }, description: "Solo lo necesario para entrar; no incluye correos ni participantes." },
   DeletedRoom: { type: "object", required: ["id", "name", "deleted"], properties: { id: { type: "string" }, name: { type: "string" }, deleted: { type: "boolean", enum: [true] } } },
   Message: {
@@ -52,14 +53,14 @@ export const collaborationSchemas = {
   IceServersResponse: {
     type: "object", required: ["iceServers"],
     properties: { iceServers: { type: "array", items: ref("IceServer") } },
-    example: { iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }, { urls: ["turn:turn.ejemplo.com:3478?transport=udp", "turns:turn.ejemplo.com:5349"], username: "usuario-turn", credential: "clave-turn" }] },
+    example: { iceServers: [{ urls: ["stun:turn.ejemplo.com:3478"] }, { urls: ["turn:turn.ejemplo.com:3478?transport=udp", "turn:turn.ejemplo.com:3478?transport=tcp", "turns:turn.ejemplo.com:443?transport=tcp"], username: "usuario-turn", credential: "clave-turn" }] },
   },
   ApiError: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } },
 };
 
 export const collaborationPaths = {
   "/api/v1/rooms": {
-    get: { tags: ["Salas"], operationId: "listRooms", summary: "Listar salas", description: routeSecurity, security: [{ bearerAuth: [] }], responses: { ...authErrors, "200": response("Lista de salas", { type: "array", items: ref("Room") }), "500": error("Error interno") } },
+    get: { tags: ["Salas"], operationId: "listRooms", summary: "Mis salas: las que el usuario creó o en las que entró", description: routeSecurity + " El usuario sale siempre del token (req.user.uid); la petición no admite filtros. Devuelve las salas cuyo ownerUid es el usuario y aquellas en las que quedó registrado como miembro al unirse (POST /api/v1/rooms/{roomId}/join o join-room por Socket.IO), sin duplicados y de la más reciente a la más antigua. Las salas de otros usuarios en las que nunca entró no aparecen; se puede seguir entrando a ellas por ID.", security: [{ bearerAuth: [] }], responses: { ...authErrors, "200": response("Salas del usuario", { type: "array", items: ref("Room") }), "500": error("Error interno") } },
     post: { tags: ["Salas"], operationId: "createRoom", summary: "Crear sala", description: routeSecurity, security: [{ bearerAuth: [] }], requestBody: body("CreateRoom"), responses: { ...authErrors, "201": response("Sala creada; ownerUid y ownerUsername salen del token y del perfil", ref("Room")), "400": error("INVALID_ROOM_NAME: nombre vacío o de más de 60 caracteres"), "403": error("PROFILE_INCOMPLETE: el usuario no tiene perfil con username"), "500": error("Error interno") } },
   },
   "/api/v1/rooms/{roomId}": {
@@ -73,9 +74,15 @@ export const collaborationPaths = {
     parameters: [{ ...roomId, description: "ID de la sala. Se recortan espacios en el servidor." }],
     get: {
       tags: ["Salas"], operationId: "joinRoom", summary: "Validar el ingreso a una sala por su ID (US-08)",
-      description: routeSecurity + " Comprueba que la sala existe antes de conectarse por Socket.IO (room:join). Solo lee: no añade participantes ni escribe en Firestore. Un ID vacío, solo con espacios o que no es un ID válido de Firestore (por ejemplo, con \"/\") responde igual que una sala inexistente. La sala no tiene campo de estado, así que solo se valida su existencia.",
+      description: routeSecurity + " Comprueba que la sala existe antes de conectarse por Socket.IO (room:join). Solo lee: no añade participantes ni escribe en Firestore (para quedar registrado en Mis salas, usar POST). Un ID vacío, solo con espacios o que no es un ID válido de Firestore (por ejemplo, con \"/\") responde igual que una sala inexistente. La sala no tiene campo de estado, así que solo se valida su existencia.",
       security: [{ bearerAuth: [] }],
       responses: { ...authErrors, "200": response("La sala existe y se puede entrar", ref("RoomJoin")), "404": { description: "ROOM_NOT_FOUND: sala inexistente o ID inválido", content: json({ ...ref("ApiError"), example: { error: { code: "ROOM_NOT_FOUND", message: "Sala no encontrada." } } }) }, "500": error("Error interno") },
+    },
+    post: {
+      tags: ["Salas"], operationId: "joinRoomAsMember", summary: "Unirse a una sala por su ID y guardarla en Mis salas",
+      description: routeSecurity + " Mismas validaciones que GET (404 para ID vacío, inválido o sala inexistente). Además guarda al usuario del token como miembro de la sala (arrayUnion: repetirlo no duplica). Nunca crea la sala. No cambia updatedAt ni devuelve la lista de miembros. join-room por Socket.IO también registra la membresía.",
+      security: [{ bearerAuth: [] }],
+      responses: { ...authErrors, "200": response("Unido: la sala aparecerá en Mis salas", ref("RoomJoin")), "404": { description: "ROOM_NOT_FOUND: sala inexistente o ID inválido", content: json({ ...ref("ApiError"), example: { error: { code: "ROOM_NOT_FOUND", message: "Sala no encontrada." } } }) }, "500": error("Error interno") },
     },
   },
   "/api/v1/rooms/{roomId}/messages": {
@@ -107,7 +114,7 @@ export const collaborationPaths = {
   "/api/v1/rtc/ice-servers": {
     get: {
       tags: ["WebRTC"], operationId: "getIceServers", summary: "Servidores ICE (STUN/TURN) para WebRTC (T-03)",
-      description: "Requiere Authorization Bearer con un ID token Firebase. Devuelve la lista para `new RTCPeerConnection({ iceServers })`. Se configura con variables de entorno: `ICE_STUN_URLS` (lista separada por comas, stun: o stuns:; si está vacía se usa stun:stun.l.google.com:19302), `ICE_TURN_URLS` (turn: o turns:, opcional), `ICE_TURN_USERNAME` e `ICE_TURN_CREDENTIAL` (obligatorias si hay TURN). Si la configuración es inválida, el servicio no arranca. backend-realtime entrega la misma lista en el ack de join-room y en el evento webrtc-ice-servers.",
+      description: "Requiere Authorization Bearer con un ID token Firebase. Devuelve la lista para `new RTCPeerConnection({ iceServers })`. Se configura con variables de entorno: `ICE_STUN_URLS` (lista separada por comas, stun: o stuns:; opcional), `ICE_TURN_URLS` (turn: o turns:, opcional), `ICE_TURN_USERNAME` e `ICE_TURN_CREDENTIAL` (obligatorias si hay TURN). No hay servidores por defecto: sin ninguna variable devuelve una lista vacía y el servicio registra una advertencia. Si la configuración es inválida, el servicio no arranca. backend-realtime entrega la misma lista en el ack de join-room y en el evento webrtc-ice-servers.",
       security: [{ bearerAuth: [] }],
       responses: { ...authErrors, "200": response("Servidores ICE configurados", ref("IceServersResponse")), "500": error("Error interno") },
     },
@@ -119,7 +126,7 @@ export const realtimeContract = {
   health: "/health", socketIoPath: "/socket.io/", protocol: "Socket.IO v4",
   auth: { location: "handshake.auth.token", type: "Firebase ID token", error: "connect_error: UNAUTHORIZED" },
   clientEvents: {
-    "join-room": { payload: { roomId: "string", lastMessageId: "string (opcional)", previousSocketId: "string (opcional, US-12: socket anterior del mismo usuario a liberar)" }, alias: "room:join", ack: "{ ok: true, data: { roomId, users: [{ uid, username, connections }], count, participants: room-users, socketId, peers: [{ socketId, userId, userName }], iceServers, missed: [new-message...] } }", missed: "Con lastMessageId de esa sala: mensajes posteriores en orden ascendente (máx. 200). Sin él, inexistente o de otra sala: los últimos 50. Entrar de nuevo no duplica la presencia.", errors: ["INVALID_ROOM", "ROOM_NOT_FOUND", "DISCONNECTED", "UNAUTHORIZED", "BUSY", "SERVICE_UNAVAILABLE"] },
+    "join-room": { payload: { roomId: "string", lastMessageId: "string (opcional)", previousSocketId: "string (opcional, US-12: socket anterior del mismo usuario a liberar)" }, alias: "room:join", ack: "{ ok: true, data: { roomId, users: [{ uid, username, connections }], count, participants: room-users, socketId, peers: [{ socketId, userId, userName }], iceServers, missed: [new-message...] } }", missed: "Con lastMessageId de esa sala: mensajes posteriores en orden ascendente (máx. 200). Sin él, inexistente o de otra sala: los últimos 50. Entrar de nuevo no duplica la presencia. La primera vez que un socket entra a la sala, el usuario del token queda registrado como miembro (Mis salas), sin crear la sala.", errors: ["INVALID_ROOM", "ROOM_NOT_FOUND", "DISCONNECTED", "UNAUTHORIZED", "BUSY", "SERVICE_UNAVAILABLE"] },
     "send-message": { payload: { roomId: "string", text: "string (1..4000 caracteres después de trim)" }, alias: "message:send", ack: "{ ok: true, data: new-message }", order: "sesión → sala existe (ROOM_NOT_FOUND) → socket unido a esa sala (NOT_IN_ROOM) → texto (INVALID_MESSAGE)", errors: ["INVALID_ROOM", "ROOM_NOT_FOUND", "NOT_IN_ROOM", "INVALID_MESSAGE", "UNAUTHORIZED", "BUSY", "SERVICE_UNAVAILABLE"] },
     "room:leave": { payload: { roomId: "string" } },
     "get-room-users": { payload: { roomId: "string" }, ack: "{ ok: true, data: room-users }", errors: ["INVALID_ROOM", "NOT_IN_ROOM", "UNAUTHORIZED", "BUSY"] },

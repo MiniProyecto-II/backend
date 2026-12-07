@@ -2,16 +2,17 @@ import { Server } from "socket.io";
 import { createHttpServer } from "./http";
 import { createSocketAuthMiddleware } from "./auth";
 import { DEFAULT_PING_INTERVAL_MS, DEFAULT_PING_TIMEOUT_MS, type RealtimeConfig } from "./config";
-import type { getRoomById } from "../../src/repositories/roomRepository";
+import type { addRoomMember, getRoomById } from "../../src/repositories/roomRepository";
 import type { createMessage, getLatestMessages, getMessagesAfter } from "../../src/repositories/messageRepository";
 import { MESSAGE_TEXT_MAX_LENGTH, toMessageResponse, type MessageResponse } from "../../src/models/message";
-import { readIceServers } from "../../src/config/iceServers";
 import { PeerMesh, type Peer } from "./mesh";
 
 export interface Identity { uid: string; username: string; expiresAt: number }
 export interface Dependencies {
   authenticate(token: string): Promise<Identity>;
   getRoomById: typeof getRoomById;
+  /** Mis salas: guarda al usuario como miembro al entrar. Opcional para las pruebas que no lo usan. */
+  addRoomMember?: typeof addRoomMember;
   createMessage: typeof createMessage;
   getMessagesAfter: typeof getMessagesAfter;
   getLatestMessages: typeof getLatestMessages;
@@ -123,7 +124,7 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
   const joinedAt = new Map<string, Map<string, number>>();
   // Malla P2P por sala (T-03 · BE-03) y servidores ICE (T-03 · BE-02).
   const mesh = new PeerMesh();
-  const iceServers = config.iceServers ?? readIceServers({});
+  const iceServers = config.iceServers ?? [];
   /**
    * Libera todo lo P2P de un socket (US-12 · BE-05): lo quita de la malla de cada sala y avisa
    * peer-left a los demás para que cierren su RTCPeerConnection. Se puede llamar varias veces.
@@ -262,6 +263,12 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       if (!socket.connected) throw new EventError("DISCONNECTED", "La conexión se cerró.");
       await socket.join(channel(id));
       if (!socket.connected) return;
+      // Mis salas: la primera vez que este socket entra a la sala se guarda como miembro al usuario
+      // del token verificado (identity.uid, nunca datos del cliente). Es update + arrayUnion: no
+      // duplica ni crea la sala. No bloquea la entrada: si falla, solo se registra un aviso.
+      if (!joined.has(id) && deps.addRoomMember) {
+        deps.addRoomMember(id, identity.uid).catch(() => console.warn(`No se pudo registrar el miembro de la sala ${id}.`));
+      }
       joined.add(id);
       const members = presence.get(id) ?? new Map();
       // participant-joined solo si el usuario no estaba ya (repetir join-room u otra pestaña no lo duplica).
