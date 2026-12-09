@@ -38,7 +38,8 @@ El cliente conecta con `io(URL_REALTIME, { auth: { token: firebaseIdToken } })`.
 | room-deleted | Servidor a la sala | {roomId,roomName}; el anfitrión eliminó la sala; después el servidor saca a los sockets de la sala |
 | webrtc-offer / webrtc-answer / webrtc-ice-candidate | Cliente → servidor → un socket | Señalización WebRTC; ver «Videollamada WebRTC» |
 | webrtc-ice-servers | Cliente | Ack con {iceServers} |
-| peer-joined | Servidor a la sala (menos quien entra) | {roomId,socketId,userId,userName}; un socket entra a la malla P2P |
+| peer-joined | Servidor a la sala (menos quien entra) | {roomId,socketId,userId,userName,media}; un socket entra a la malla P2P |
+| webrtc:media-state | Cliente → servidor → resto de la sala | {roomId,audio,video,screen}; estado de micrófono, cámara y pantalla. El servidor guarda el último y lo reenvía con socketId y userId |
 | peer-left | Servidor a la sala | {roomId,socketId,userId,userName,reason,detail?}; un socket sale de la malla P2P (left, disconnected o replaced; ver «Liberación de recursos P2P») |
 
 Los acknowledgements usan `{ok:true,data}` o `{ok:false,error:{code,message}}`. Códigos: INVALID_ROOM, ROOM_NOT_FOUND, NOT_IN_ROOM, INVALID_MESSAGE, PEER_NOT_FOUND, INVALID_SIGNAL, UNAUTHORIZED, DISCONNECTED, BUSY, SERVICE_UNAVAILABLE. Una falla de escritura no emite new-message. Las operaciones de cada socket se serializan; se limita la cola a 32 y los paquetes a 32 KiB. La presencia agrupa pestañas de un mismo usuario y se limpia en desconexión.
@@ -132,7 +133,7 @@ No hay servidores por defecto: si no se configura ninguno, `iceServers` es `[]` 
 
 **Malla P2P (BE-03).**
 
-1. El cliente emite `join-room`. El ack trae, además de lo de siempre, `socketId` (el suyo), `peers` (`[{ socketId, userId, userName }]`, los demás sockets de la sala) e `iceServers`.
+1. El cliente emite `join-room`. El ack trae, además de lo de siempre, `socketId` (el suyo), `peers` (`[{ socketId, userId, userName, media }]`, los demás sockets de la sala, cada uno con su último estado de medios `{ audio, video, screen }`) e `iceServers`.
 2. **Quien entra crea la oferta** para cada elemento de `peers`. Los que ya estaban reciben `peer-joined` `{ roomId, socketId, userId, userName }`, preparan una RTCPeerConnection para ese socketId y esperan la oferta. Así nunca hay ofertas cruzadas, sin importar el orden de entrada.
 3. Al salir con `room:leave`, los demás reciben `peer-left` `{ roomId, socketId, userId, userName, reason: "left" }` y cierran la RTCPeerConnection de ese socketId.
 4. Repetir `join-room` desde el mismo socket no duplica el peer. Otra pestaña del mismo usuario es otro peer (tiene su propio socketId).
@@ -146,6 +147,8 @@ No hay servidores por defecto: si no se configura ninguno, `iceServers` es `[]` 
 | `webrtc-answer` | `{ roomId, to, sdp: { type: "answer", sdp } }` | `webrtc-answer` `{ roomId, from, fromUserId, fromUserName, sdp }` |
 | `webrtc-ice-candidate` | `{ roomId, to, candidate }` (`candidate` = `RTCIceCandidateInit` o `null` al terminar) | `webrtc-ice-candidate` `{ roomId, from, fromUserId, fromUserName, candidate }` |
 | `webrtc-ice-servers` | `{}` | (solo ack) `{ iceServers }` |
+
+**Estado de medios (US-12).** `webrtc:media-state` `{ roomId, audio, video, screen }` (los tres booleanos) no va a un socket concreto: el servidor guarda el último estado del socket y lo reenvía a los demás de la sala como `{ roomId, socketId, userId, audio, video, screen }` (socketId y userId los pone el servidor). Quien entre después lo recibe en `peers[].media` del ack de `join-room`; `peer-joined` trae `media` todo en `false`. Errores: `INVALID_ROOM`, `NOT_IN_ROOM`, `INVALID_MEDIA_STATE`, `UNAUTHORIZED`. Existe porque el receptor no puede deducirlo de las pistas: Firefox no marca como silenciada una pista remota cuando el otro deja de enviarla.
 
 Ack: `{ ok: true, data: { to } }` o `{ ok: false, error }`. Códigos: `INVALID_ROOM`, `NOT_IN_ROOM` (quien envía no está en la sala), `PEER_NOT_FOUND` (el destino no está en esa sala, ya salió o es uno mismo), `INVALID_SIGNAL` (SDP de otro tipo, vacía o de más de 30000 caracteres; candidato mal formado), `UNAUTHORIZED`. Estos eventos no pasan por la cola de Firestore: responden de inmediato porque los candidatos llegan en ráfagas.
 
