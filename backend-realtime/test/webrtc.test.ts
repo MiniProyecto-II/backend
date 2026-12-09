@@ -77,8 +77,8 @@ test("BE-02 y BE-03: join-room devuelve socketId, peers e iceServers; peer-joine
   const vistosBeto = escuchar(beto, ["peer-joined"]);
   const segundo = await ack(beto, "join-room", { roomId: "A" });
   await delay(50);
-  assert.deepEqual(segundo.data.peers, [{ socketId: ana.id, userId: "ana", userName: "user-ana" }], "quien entra recibe a quién enviar ofertas");
-  assert.deepEqual(vistosAna, [["peer-joined", { roomId: "A", socketId: beto.id, userId: "beto", userName: "user-beto" }]]);
+  assert.deepEqual(segundo.data.peers, [{ socketId: ana.id, userId: "ana", userName: "user-ana", media: { audio: false, video: false, screen: false } }], "quien entra recibe a quién enviar ofertas");
+  assert.deepEqual(vistosAna, [["peer-joined", { roomId: "A", socketId: beto.id, userId: "beto", userName: "user-beto", media: { audio: false, video: false, screen: false } }]]);
   assert.deepEqual(vistosBeto, [], "quien entra no recibe su propio peer-joined");
   assert.deepEqual(vistosB, [], "otra sala no recibe nada");
 
@@ -167,7 +167,7 @@ test("BE-03: entradas y salidas en cualquier orden mantienen la malla coherente"
   // Sale el primero que entró
   await ack(ana, "room:leave", { roomId: "A" });
   await delay(50);
-  assert.deepEqual(vistosBeto, [["peer-left", { roomId: "A", socketId: ana.id, userId: "ana", userName: "user-ana", reason: "left" }]]);
+  assert.deepEqual(vistosBeto, [["peer-left", { roomId: "A", socketId: ana.id, userId: "ana", userName: "user-ana", media: { audio: false, video: false, screen: false }, reason: "left" }]]);
   assert.equal((await ack(beto, "webrtc-offer", { roomId: "A", to: ana.id, sdp: offer })).error.code, "PEER_NOT_FOUND");
 
   // Entra uno nuevo y vuelve el que se fue

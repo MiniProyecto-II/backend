@@ -5,7 +5,7 @@ import { DEFAULT_PING_INTERVAL_MS, DEFAULT_PING_TIMEOUT_MS, type RealtimeConfig 
 import type { addRoomMember, getRoomById } from "../../src/repositories/roomRepository";
 import type { createMessage, getLatestMessages, getMessagesAfter } from "../../src/repositories/messageRepository";
 import { MESSAGE_TEXT_MAX_LENGTH, toMessageResponse, type MessageResponse } from "../../src/models/message";
-import { PeerMesh, type Peer } from "./mesh";
+import { MEDIA_OFF, PeerMesh, type MediaState, type Peer } from "./mesh";
 
 export interface Identity { uid: string; username: string; expiresAt: number }
 export interface Dependencies {
@@ -32,6 +32,8 @@ export const EVENTS = {
   webrtcIceServers: "webrtc-ice-servers",
   peerJoined: "peer-joined",
   peerLeft: "peer-left",
+  // US-12: estado de micrófono, cámara y pantalla que declara cada peer
+  webrtcMediaState: "webrtc:media-state",
   // US-09: listado de usuarios conectados en la sala
   roomUsers: "room-users",
   getRoomUsers: "get-room-users",
@@ -66,6 +68,8 @@ export type PeerPayload = Peer & { roomId: string };
  */
 export type PeerLeftReason = "left" | "disconnected" | "replaced";
 export type PeerLeftPayload = PeerPayload & { reason: PeerLeftReason; detail?: string };
+/** Payload de webrtc:media-state hacia los demás: quién (socketId, userId) y qué envía. */
+export type MediaStatePayload = MediaState & { roomId: string; socketId: string; userId: string };
 
 /** Límites de la señalización: una SDP de audio y video ronda 3-10 KB; el paquete total no pasa de 32 KiB. */
 export const SDP_MAX_LENGTH = 30000;
@@ -89,6 +93,15 @@ function validSdp(value: any, type: "offer" | "answer") {
     throw new EventError("INVALID_SIGNAL", `Envía una descripción SDP de tipo ${type} válida.`);
   }
   return { type, sdp: value.sdp as string };
+}
+
+/** Valida { audio, video, screen } (los tres booleanos) y devuelve solo esos campos. */
+function validMediaState(value: any): MediaState {
+  if (!value || typeof value !== "object" || typeof value.audio !== "boolean" ||
+      typeof value.video !== "boolean" || typeof value.screen !== "boolean") {
+    throw new EventError("INVALID_MEDIA_STATE", "Envía audio, video y screen como verdadero o falso.");
+  }
+  return { audio: value.audio, video: value.video, screen: value.screen };
 }
 
 /** Valida un RTCIceCandidateInit (o null = fin de candidatos) y devuelve solo sus campos conocidos. */
@@ -292,7 +305,8 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
         previous.disconnect(true);
       }
       // Malla P2P: quien entra recibe los peers actuales y les envía la oferta; ellos reciben peer-joined.
-      const self: Peer = { socketId: socket.id, userId: identity.uid, userName: identity.username };
+      // Cada peer lleva su último estado de medios (MEDIA_OFF hasta que envíe webrtc:media-state).
+      const self: Peer = { socketId: socket.id, userId: identity.uid, userName: identity.username, media: { ...MEDIA_OFF } };
       if (mesh.add(id, self).added) socket.to(channel(id)).emit(EVENTS.peerJoined, { roomId: id, ...self } satisfies PeerPayload);
       const peers = mesh.peers(id, socket.id);
       // Primero se une al canal y después se leen los perdidos: un mensaje que llegue en medio puede
@@ -357,6 +371,16 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       return { to };
     });
     registerSignal(EVENTS.webrtcIceServers, () => ({ iceServers }));
+    // US-12: webrtc:media-state { roomId, audio, video, screen }. El servidor guarda el último estado
+    // del socket (lo entrega en peers del ack de join-room a quien entre después) y lo reenvía al resto
+    // de la sala con el socketId y el userId del token, nunca los que envíe el cliente.
+    registerSignal(EVENTS.webrtcMediaState, payload => {
+      const id = roomId(payload);
+      const media = validMediaState(payload);
+      if (!mesh.setMedia(id, socket.id, media)) throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala antes de iniciar la llamada.");
+      socket.to(channel(id)).emit(EVENTS.webrtcMediaState, { roomId: id, socketId: socket.id, userId: identity.uid, ...media } satisfies MediaStatePayload);
+      return media;
+    });
 
     // US-12 · BE-05: al detectar la desconexión (cierre, caída de red, latido sin respuesta o sesión
     // expirada) se liberan primero los recursos P2P y después la presencia.

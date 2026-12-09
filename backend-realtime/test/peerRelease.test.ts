@@ -46,7 +46,7 @@ test("al desconectarse, sale de la malla de todas sus salas y los peers reciben 
 
   ana.disconnect();
   await delay(80);
-  assert.deepEqual(vistosBeto, [{ roomId: "A", socketId: anaId, userId: "ana", userName: "user-ana", reason: "disconnected", detail: "client namespace disconnect" }]);
+  assert.deepEqual(vistosBeto, [{ roomId: "A", socketId: anaId, userId: "ana", userName: "user-ana", media: { audio: false, video: false, screen: false }, reason: "disconnected", detail: "client namespace disconnect" }]);
   assert.deepEqual(vistosDora.map(p => [p.roomId, p.socketId, p.reason]), [["B", anaId, "disconnected"]]);
   assert.deepEqual(server.mesh.peers("A").map(p => p.socketId), [beto.id]);
   assert.deepEqual(server.mesh.peers("B").map(p => p.socketId), [dora.id]);
