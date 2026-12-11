@@ -69,7 +69,7 @@ export type PeerPayload = Peer & { roomId: string };
 export type PeerLeftReason = "left" | "disconnected" | "replaced";
 export type PeerLeftPayload = PeerPayload & { reason: PeerLeftReason; detail?: string };
 /** Payload de webrtc:media-state hacia los demás: quién (socketId, userId) y qué envía. */
-export type MediaStatePayload = MediaState & { roomId: string; socketId: string; userId: string };
+export type MediaStatePayload = MediaState & { roomId: string; socketId: string; userId: string; userName: string };
 
 /** Límites de la señalización: una SDP de audio y video ronda 3-10 KB; el paquete total no pasa de 32 KiB. */
 export const SDP_MAX_LENGTH = 30000;
@@ -377,8 +377,16 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     registerSignal(EVENTS.webrtcMediaState, payload => {
       const id = roomId(payload);
       const media = validMediaState(payload);
-      if (!mesh.setMedia(id, socket.id, media)) throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala antes de iniciar la llamada.");
-      socket.to(channel(id)).emit(EVENTS.webrtcMediaState, { roomId: id, socketId: socket.id, userId: identity.uid, ...media } satisfies MediaStatePayload);
+      if (!mesh.setMedia(id, socket.id, media)) {
+        throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala antes de iniciar la llamada.");
+      }
+      socket.to(channel(id)).emit(EVENTS.webrtcMediaState, {
+        roomId: id,
+        socketId: socket.id,
+        userId: identity.uid,
+        userName: identity.username,
+        ...media,
+      } satisfies MediaStatePayload);
       return media;
     });
 

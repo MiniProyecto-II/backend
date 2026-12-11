@@ -49,7 +49,9 @@ test("media-state llega a los demás de la sala con el socketId y el userId del 
   const r = await ack(ana, "webrtc:media-state", { roomId: "A", audio: true, video: true, screen: false, socketId: "falso", userId: "intruso" });
   assert.deepEqual(r, { ok: true, data: { audio: true, video: true, screen: false } });
   await delay(50);
-  assert.deepEqual(vistosBeto, [{ roomId: "A", socketId: ana.id, userId: "ana", audio: true, video: true, screen: false }]);
+  assert.deepEqual(vistosBeto, [
+    { roomId: "A", socketId: ana.id, userId: "ana", userName: "user-ana", audio: true, video: true, screen: false }
+  ]);
   assert.deepEqual(vistosAna, [], "quien lo envía no lo recibe");
   assert.deepEqual(vistosCarla, [], "otra sala no recibe nada");
 });
