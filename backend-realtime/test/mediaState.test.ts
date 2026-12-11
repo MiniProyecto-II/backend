@@ -103,3 +103,17 @@ test("rechaza estados inválidos y a quien no está en la malla de la sala", asy
   await delay(50);
   assert.deepEqual(vistos, [], "nada inválido se reenvía");
 });
+
+test("al compartir pantalla, si otro usuario estaba presentando su estado screen pasa a false", async t => {
+  const { connect } = await montar(t);
+  const ana = await connect("ana"), beto = await connect("beto");
+  for (const s of [ana, beto]) await ack(s, "join-room", { roomId: "A" });
+  const vistosAna = escuchar(ana, "webrtc:media-state");
+
+  await ack(ana, "webrtc:media-state", { roomId: "A", audio: true, video: false, screen: true });
+  await ack(beto, "webrtc:media-state", { roomId: "A", audio: true, video: false, screen: true });
+  await delay(50);
+
+  assert.equal(vistosAna.some(v => v.userId === "ana" && v.screen === false), true);
+  assert.equal(vistosAna.some(v => v.userId === "beto" && v.screen === true), true);
+});
