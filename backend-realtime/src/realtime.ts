@@ -380,6 +380,24 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       if (!mesh.setMedia(id, socket.id, media)) {
         throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala antes de iniciar la llamada.");
       }
+
+      // Exclusividad de pantalla compartida (US-14): si alguien empieza a presentar, apaga screen en los demás
+      if (media.screen) {
+        for (const other of mesh.peers(id, socket.id)) {
+          if (other.media.screen) {
+            const updatedOther = { ...other.media, screen: false };
+            mesh.setMedia(id, other.socketId, updatedOther);
+            io.to(channel(id)).emit(EVENTS.webrtcMediaState, {
+              roomId: id,
+              socketId: other.socketId,
+              userId: other.userId,
+              userName: other.userName,
+              ...updatedOther,
+            } satisfies MediaStatePayload);
+          }
+        }
+      }
+
       socket.to(channel(id)).emit(EVENTS.webrtcMediaState, {
         roomId: id,
         socketId: socket.id,
