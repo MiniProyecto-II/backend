@@ -1,12 +1,7 @@
 import { existsSync } from "node:fs";
 import { applicationDefault, cert, getApps, initializeApp } from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
 
-/**
- * Credenciales de Firebase Admin: FIREBASE_PROJECT_ID + FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY
- * (Render y Docker) o GOOGLE_APPLICATION_CREDENTIALS con la ruta a un archivo que exista.
- * Sin ninguna de las dos, el SDK de Google rechaza una promesa interna al abrir Firestore que no se
- * puede capturar y el proceso se cae en bucle; por eso se falla al arrancar con un mensaje claro.
- */
 export function assertFirebaseCredentials(env: NodeJS.ProcessEnv = process.env): void {
   const { FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY, GOOGLE_APPLICATION_CREDENTIALS } = env;
   if (FIREBASE_PROJECT_ID && FIREBASE_CLIENT_EMAIL && FIREBASE_PRIVATE_KEY) return;
@@ -23,11 +18,53 @@ export function initializeFirebase(): void {
   assertFirebaseCredentials();
   const { FIREBASE_PROJECT_ID: projectId, FIREBASE_CLIENT_EMAIL: clientEmail, FIREBASE_PRIVATE_KEY: rawKey } = process.env;
   if (projectId && clientEmail && rawKey) {
-    initializeApp({ credential: cert({
-      projectId, clientEmail,
-      privateKey: rawKey.replace(/^["']|["']$/g, "").replace(/\\r/g, "").replace(/\r/g, "").replace(/\\n/g, "\n"),
-    }) });
+    initializeApp({
+      credential: cert({
+        projectId,
+        clientEmail,
+        privateKey: rawKey.replace(/^["']|["']$/g, "").replace(/\\r/g, "").replace(/\r/g, "").replace(/\\n/g, "\n"),
+      }),
+    });
   } else {
     initializeApp({ credential: applicationDefault(), ...(projectId ? { projectId } : {}) });
   }
+}
+
+export interface PerfilVisual {
+  uid: string;
+  username: string;
+  iniciales: string;
+  avatar?: string;
+}
+
+export async function obtenerPerfilesVisuales(uids: string[]): Promise<Map<string, PerfilVisual>> {
+  const resultado = new Map<string, PerfilVisual>();
+  const unicos = [...new Set(uids.filter(Boolean))];
+  if (unicos.length === 0) return resultado;
+
+  initializeFirebase();
+  const db = getFirestore();
+  const refs = unicos.map((uid) => db.collection("users").doc(uid));
+  const docs = await db.getAll(...refs);
+
+  for (const doc of docs) {
+    if (!doc.exists) continue;
+    const d = doc.data() ?? {};
+    const nombres = typeof d.nombres === "string" ? d.nombres.trim() : "";
+    const apellidos = typeof d.apellidos === "string" ? d.apellidos.trim() : "";
+    const username = typeof d.username === "string" ? d.username.trim() : "usuario";
+    const iniciales =
+      `${nombres.charAt(0)}${apellidos.charAt(0)}`.toUpperCase() ||
+      username.slice(0, 2).toUpperCase() ||
+      "US";
+
+    resultado.set(doc.id, {
+      uid: doc.id,
+      username,
+      iniciales,
+      ...(typeof d.avatar === "string" && d.avatar ? { avatar: d.avatar } : {}),
+    });
+  }
+
+  return resultado;
 }

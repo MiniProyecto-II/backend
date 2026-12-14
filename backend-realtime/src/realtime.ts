@@ -6,6 +6,7 @@ import type { addRoomMember, getRoomById } from "../../src/repositories/roomRepo
 import type { createMessage, getLatestMessages, getMessagesAfter } from "../../src/repositories/messageRepository";
 import { MESSAGE_TEXT_MAX_LENGTH, toMessageResponse, type MessageResponse } from "../../src/models/message";
 import { MEDIA_OFF, PeerMesh, type MediaState, type Peer } from "./mesh";
+import { obtenerPerfilesVisuales, type PerfilVisual } from "./firebase";
 
 export interface Identity { uid: string; username: string; expiresAt: number }
 export interface Dependencies {
@@ -37,6 +38,7 @@ export const EVENTS = {
   // US-09: listado de usuarios conectados en la sala
   roomUsers: "room-users",
   getRoomUsers: "get-room-users",
+  roomsPresence: "rooms:presence",
 } as const;
 const LEGACY_ALIASES = { [EVENTS.joinRoom]: "room:join", [EVENTS.sendMessage]: "message:send" } as const;
 
@@ -133,6 +135,7 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     pingTimeout: config.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
   });
   const presence = new Map<string, Map<string, Identity>>();
+  const profileCache = new Map<string, PerfilVisual>();
   // Hora en que entró cada socket a cada sala: roomId -> socketId -> ms (US-09, para joinedAt).
   const joinedAt = new Map<string, Map<string, number>>();
   // Malla P2P por sala (T-03 · BE-03) y servidores ICE (T-03 · BE-02).
@@ -148,14 +151,23 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
     }
   };
   const channel = roomChannel;
+
   const snapshot = (roomId: string) => {
-    const users = new Map<string, { uid: string; username: string; connections: number }>();
+    const users = new Map<string, { uid: string; username: string; connections: number; iniciales?: string; avatar?: string }>();
     for (const user of presence.get(roomId)?.values() ?? []) {
       const previous = users.get(user.uid);
-      users.set(user.uid, { uid: user.uid, username: user.username, connections: (previous?.connections ?? 0) + 1 });
+      const visual = profileCache.get(user.uid);
+      users.set(user.uid, {
+        uid: user.uid,
+        username: user.username,
+        connections: (previous?.connections ?? 0) + 1,
+        ...(visual?.iniciales ? { iniciales: visual.iniciales } : {}),
+        ...(visual?.avatar ? { avatar: visual.avatar } : {}),
+      });
     }
     return { roomId, users: [...users.values()], count: users.size };
   };
+
   const publish = (roomId: string) => io.to(channel(roomId)).emit("presence:update", snapshot(roomId));
   /**
    * Listado de usuarios conectados (US-09 · BE-04): uno por usuario, ordenados por hora de entrada.
@@ -191,11 +203,25 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
   }
 
   io.use(createSocketAuthMiddleware(deps.authenticate));
+
   io.on("connection", socket => {
     const identity: Identity = socket.data.identity;
     const joined = new Set<string>();
     // Visible para evictRoom: al eliminar una sala hay que olvidar la pertenencia de cada socket.
     socket.data.joined = joined;
+
+    // Registrar avatar enviado en el handshake inmediatamente al conectarse
+    const avatarHandshake = typeof socket.handshake.auth?.avatar === "string" ? socket.handshake.auth.avatar.trim() : "";
+    if (avatarHandshake) {
+      const previo = profileCache.get(identity.uid);
+      profileCache.set(identity.uid, {
+        uid: identity.uid,
+        username: identity.username,
+        iniciales: previo?.iniciales ?? identity.username.slice(0, 2).toUpperCase(),
+        avatar: avatarHandshake,
+      });
+    }
+
     let queue = Promise.resolve();
     let pending = 0;
     const timer = setTimeout(() => socket.disconnect(true), Math.max(0, Math.min(identity.expiresAt - Date.now(), 2147483647)));
@@ -291,11 +317,47 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       const times = joinedAt.get(id) ?? new Map<string, number>();
       if (!times.has(socket.id)) times.set(socket.id, Date.now());
       joinedAt.set(id, times);
+
+      // Asegurar avatar del handshake en profileCache antes de consultar Firestore o publicar
+      const avatarActual =
+        typeof payload?.avatar === "string" && payload.avatar.trim()
+          ? payload.avatar.trim()
+          : typeof socket.handshake.auth?.avatar === "string"
+            ? socket.handshake.auth.avatar.trim()
+            : "";
+      if (avatarActual) {
+        const previo = profileCache.get(identity.uid);
+        profileCache.set(identity.uid, {
+          uid: identity.uid,
+          username: identity.username,
+          iniciales: previo?.iniciales ?? identity.username.slice(0, 2).toUpperCase(),
+          avatar: avatarActual,
+        });
+      }
+
+      // Precarga el perfil visual (iniciales y color de avatar) de todos los presentes en la sala
+      const uidsPresentes = [...new Set([...members.values()].map((m) => m.uid))];
+      try {
+        const perfiles = await obtenerPerfilesVisuales(uidsPresentes);
+        for (const [uid, visual] of perfiles) {
+          const previo = profileCache.get(uid);
+          profileCache.set(uid, {
+            ...visual,
+            avatar: visual.avatar || previo?.avatar,
+          });
+        }
+      } catch (err) {
+        console.warn("No se pudieron cargar perfiles visuales desde Firestore:", err);
+      }
+
       if (!wasPresent) {
         io.to(channel(id)).emit(EVENTS.participantJoined, participant(id));
         publishRoomUsers(id); // usuario nuevo: listado actualizado a toda la sala
       }
+
+      // Publicar presence:update DESPUÉS de actualizar profileCache con Firestore + handshake
       publish(id);
+
       // US-12: al reconectar, el cliente puede indicar su socket anterior. Si sigue vivo para el servidor
       // (el latido aún no lo detectó) y es del mismo usuario, se libera ya y se cierra, para que los demás
       // no queden con una conexión P2P fantasma.
@@ -341,6 +403,50 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
       const id = roomId(payload);
       if (!joined.has(id)) throw new EventError("NOT_IN_ROOM", "Debes entrar a la sala para ver quién está conectado.");
       return roomUsers(id);
+    });
+
+    // Consulta de presencia en lote para "Mis salas" (solo lectura, con avatar e iniciales reales)
+    register([EVENTS.roomsPresence], async payload => {
+      const ids = Array.isArray(payload?.roomIds)
+        ? payload.roomIds
+            .filter((v: unknown): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= 128 && !v.includes("/"))
+            .slice(0, 50)
+        : [];
+
+      const faltantes: string[] = [];
+      for (const id of ids) {
+        for (const member of presence.get(id.trim())?.values() ?? []) {
+          if (!profileCache.has(member.uid)) faltantes.push(member.uid);
+        }
+      }
+
+      if (faltantes.length > 0) {
+        try {
+          const nuevos = await obtenerPerfilesVisuales(faltantes);
+          for (const [uid, perfil] of nuevos) profileCache.set(uid, perfil);
+        } catch {
+          // Si falla Firestore, se usa fallback con el username del token
+        }
+      }
+
+      const result: Record<string, Array<{ uid: string; username: string; iniciales: string; avatar?: string }>> = {};
+      for (const id of ids) {
+        const cleanId = id.trim();
+        const unique = new Map<string, { uid: string; username: string; iniciales: string; avatar?: string }>();
+        for (const member of presence.get(cleanId)?.values() ?? []) {
+          if (!unique.has(member.uid)) {
+            const visual = profileCache.get(member.uid);
+            unique.set(member.uid, {
+              uid: member.uid,
+              username: member.username,
+              iniciales: visual?.iniciales ?? member.username.slice(0, 2).toUpperCase(),
+              ...(visual?.avatar ? { avatar: visual.avatar } : {}),
+            });
+          }
+        }
+        result[cleanId] = [...unique.values()];
+      }
+      return result;
     });
 
     // --- WebRTC (T-03 · BE-01): el servidor reenvía la señal solo al peer indicado de la misma sala ---
