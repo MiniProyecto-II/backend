@@ -7,6 +7,7 @@ import type { createMessage, getLatestMessages, getMessagesAfter } from "../../s
 import { MESSAGE_TEXT_MAX_LENGTH, toMessageResponse, type MessageResponse } from "../../src/models/message";
 import { MEDIA_OFF, PeerMesh, type MediaState, type Peer } from "./mesh";
 import { obtenerPerfilesVisuales, type PerfilVisual } from "./firebase";
+import { getApps } from "firebase-admin/app";
 
 export interface Identity { uid: string; username: string; expiresAt: number }
 export interface Dependencies {
@@ -335,19 +336,23 @@ export function createRealtimeServer(config: RealtimeConfig, deps: Dependencies)
         });
       }
 
-      // Precarga el perfil visual (iniciales y color de avatar) de todos los presentes en la sala
-      const uidsPresentes = [...new Set([...members.values()].map((m) => m.uid))];
-      try {
-        const perfiles = await obtenerPerfilesVisuales(uidsPresentes);
-        for (const [uid, visual] of perfiles) {
-          const previo = profileCache.get(uid);
-          profileCache.set(uid, {
-            ...visual,
-            avatar: visual.avatar || previo?.avatar,
-          });
+      // Precarga el perfil visual (iniciales y color de avatar) solo de quienes faltan en caché y si Firebase está activo
+      const uidsSinCache = [...new Set([...members.values()].map((m) => m.uid))]
+        .filter((uid) => !profileCache.get(uid)?.avatar);
+
+      if (uidsSinCache.length > 0 && getApps().length > 0) {
+        try {
+          const perfiles = await obtenerPerfilesVisuales(uidsSinCache);
+          for (const [uid, visual] of perfiles) {
+            const previo = profileCache.get(uid);
+            profileCache.set(uid, {
+              ...visual,
+              avatar: visual.avatar || previo?.avatar,
+            });
+          }
+        } catch (err) {
+          console.warn("No se pudieron cargar perfiles visuales desde Firestore:", err);
         }
-      } catch (err) {
-        console.warn("No se pudieron cargar perfiles visuales desde Firestore:", err);
       }
 
       if (!wasPresent) {
