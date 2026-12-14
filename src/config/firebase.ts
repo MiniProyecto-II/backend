@@ -55,3 +55,4 @@ export function getFirebaseAuth(): Auth {
   auth = getAuth();
   return auth;
 }
+
